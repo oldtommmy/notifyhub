@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a personal Feishu session workspace for favorites and recent chats across
+  Codex, DeepSeek Harness and Antigravity.
+
 - Recover saved desktop continuation results across gateway restarts and dsh
   adapter reconnects. Keep uncertain deliveries available for manual retrieval.
 - Reconnect Codex RPC after failures, isolate failed session reads and suppress

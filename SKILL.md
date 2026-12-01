@@ -55,6 +55,7 @@ Buttons work on continuation menu, session and result cards. The user can always
 ### Feishu commands
 
 - **帮助**、**命令**、**菜单**、`help`、`command`、`/help`、`/command` open the menu.
+- **工作台** or `/desk` shows personal favorites and recently opened sessions across enabled Agents. Use its button or **打开 1** to select an existing session, then wait for the binding confirmation. **收藏当前** or `/pin` saves the current binding. **取消收藏 1** removes the favorite at that position in the latest workspace card.
 - **会话** or `/sessions` lists sessions. Use **DSH会话**、**Codex会话** or **Antigravity会话** to switch engines.
 - Click **继续此会话** or reply with a row number. Use **上一页**、**下一页** and **状态** to navigate.
 - After binding, ordinary text goes to the original conversation. Use **切回此会话** on result cards. Refresh old signed buttons after a gateway restart.

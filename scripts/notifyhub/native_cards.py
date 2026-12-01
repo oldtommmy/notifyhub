@@ -56,6 +56,8 @@ def help_elements(view, action_value, logo_key=None):
     if action_value:
         controls = [button(f'{label} 会话', action_value('attach_list', '', engine), 'primary')
                     for engine, label in engines]
+        if view.get('workspace'):
+            controls.insert(0, button('工作台', action_value('workspace', '', 'current'), 'primary'))
         elements.append({'tag': 'action', 'actions': controls})
     engine_commands = ' · '.join(f'{label}会话' for _, label in engines)
     commands = (
@@ -70,6 +72,8 @@ def help_elements(view, action_value, logo_key=None):
         ('搜索会话 关键词', '搜索当前 Agent 的历史会话'),
         ('回复 原文 · /reply 原文', '把原文发给会话，例如「回复 1」'),
     )
+    if view.get('workspace'):
+        commands += (('工作台 · /desk', '快速打开收藏和最近用过的会话'),)
     if view.get('text_questions'):
         commands += (('文字问答 任务 · /ask 任务', '已配置提问工具时，选项可直接回 A、B 或 C'),)
     elements.extend([
@@ -118,6 +122,37 @@ def build_full_answer_card(view, pages, page, answer_id, action_value):
             'elements': elements}
 
 
+def workspace_elements(view, action_value):
+    engine_names = {'codex': 'Codex', 'dsh': 'DeepSeek Harness', 'antigravity': 'Antigravity'}
+    elements = []
+    if view.get('detail'):
+        elements.append(markdown(escape(view['detail'])))
+    number = 0
+    for label, rows in (('收藏', view['favorites']), ('最近打开', view['recent'])):
+        if not rows:
+            continue
+        elements.append(markdown(f'**{label}**'))
+        for row in rows:
+            number += 1
+            current = ' · 当前会话' if view['current'] == row['id'] else ''
+            project = ' · ' + escape(row['project']) if row['project'] else ''
+            engine = engine_names[row['engine']]
+            title = escape(row['title'])
+            elements.append(markdown(f'**{number} · {title}**{current}\n{engine}{project}'))
+            if action_value:
+                pin_kind = 'workspace_unpin' if row['pinned'] else 'workspace_pin'
+                pin_label = '取消收藏' if row['pinned'] else '收藏'
+                elements.append({'tag': 'action', 'actions': [
+                    button('继续此会话', action_value('workspace_open', row['id'], 'current'), 'primary'),
+                    button(pin_label, action_value(pin_kind, row['id'], 'current')),
+                ]})
+    if number == 0:
+        elements.append(markdown('打开一次桌面会话后，就能在这里直接切回去。发「会话」选择，或发「收藏当前」保存已绑定的会话。'))
+    else:
+        elements.append(markdown('可发送「打开 1」继续第 1 个会话。发送「收藏当前」收藏已绑定的会话。'))
+    return elements
+
+
 def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None, answer_id=None):
     kind = view.get('type')
     session = view.get('session') or {}
@@ -126,6 +161,9 @@ def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None,
     if kind == 'help':
         title = HELP_TITLE
         elements = help_elements(view, action_value, logo_key)
+    elif kind == 'workspace':
+        title = 'NotifyHub · 会话工作台'
+        elements = workspace_elements(view, action_value)
     elif kind == 'request_status':
         title = '续聊消息状态'
         phases = {'received': '已接收', 'queued': '已排队', 'running': '正在运行',
@@ -220,7 +258,7 @@ def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None,
             elements.append({'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': f'记录时间 {as_of}'}]})
         if kind in ('bound', 'status'):
             elements.append({'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': f"目录：{session.get('cwd') or '未指定'}\n会话：{session.get('id') or '未知'}"}]})
-    if action_value and kind not in ('help', 'request_status'):
+    if action_value and kind not in ('help', 'request_status', 'workspace'):
         controls = [button('刷新列表', action_value('attach_list', '')),
                     button('刷新状态' if kind == 'status' else '当前会话', action_value('status', ''))]
         if kind == 'sessions':
@@ -241,6 +279,8 @@ def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None,
             controls.append(button('最新回答', action_value('latest_answer', '')))
         if kind in ('bound', 'status', 'latest_answer'):
             controls.append(button('待回复', action_value('pending_input', '')))
+        if view.get('workspace_shortcut'):
+            controls.append(button('收藏此会话', action_value('workspace_pin', view['workspace_shortcut'], 'current')))
         if view.get('request_id'):
             controls.append(button('消息状态', action_value('request_status', view['request_id'], 'current')))
         controls.append(button('使用帮助', action_value('help', '')))

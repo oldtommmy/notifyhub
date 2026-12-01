@@ -33,7 +33,8 @@ class CardActions:
         engine, kind = value.get('engine', 'dsh'), value.get('kind')
         queries = ('status', 'latest_answer', 'pending_input')
         if not (engine in ('dsh', 'codex', 'antigravity') and kind in (*queries, 'attach', 'attach_list', 'answer_input', 'help', 'view_answer')
-                or engine == 'current' and kind in (*queries, 'request_status', 'saved_result', 'pending_overview')):
+                or engine == 'current' and kind in (*queries, 'request_status', 'saved_result', 'pending_overview',
+                                                     'workspace', 'workspace_open', 'workspace_pin', 'workspace_unpin')):
             return False
         try:
             return (int(value['expires']) >= time.time()

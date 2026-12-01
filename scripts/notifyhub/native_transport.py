@@ -25,6 +25,7 @@ from .antigravity_bridge import AntigravityBridge, sidecar_heartbeat
 from .bridge import is_allowed
 from .feishu_listener import SeenMessages
 from .state import state_lock
+from .session_workspace import COMMANDS as WORKSPACE_COMMANDS, NUMBERED_COMMANDS, SessionWorkspace
 
 
 SESSION_QUERIES = {
@@ -45,6 +46,7 @@ class NativeTransport:
         self.questions = questions
         app_id = config.get('channels', {}).get('feishu_app', {}).get('app_id', '')
         self.requests = ContinuationState(app_id) if app_id else None
+        self.workspace = SessionWorkspace(self.requests) if self.requests else None
         self.targets = {}
         self.chat_types = {}
         self.dsh_connected = lambda: False
@@ -104,6 +106,8 @@ class NativeTransport:
                 'codex': self.codex.enabled and message.get('chat_type') == 'p2p',
                 'antigravity': self.antigravity.enabled and message.get('chat_type') == 'p2p',
             }
+            if self.workspace and message.get('chat_type') == 'p2p':
+                view['workspace'] = True
             if self.questions and (view['codex'] or view['antigravity']):
                 view['text_questions'] = True
             self.enqueue({'type': 'reply', 'message_id': message_id, 'key': 'help', 'view': view})
@@ -118,10 +122,18 @@ class NativeTransport:
                 message.update(kind='attach_list', payload='')
             elif prompt.lower() in SESSION_QUERIES:
                 message.update(kind=SESSION_QUERIES[prompt.lower()], payload=None)
+            elif prompt.lower() in WORKSPACE_COMMANDS:
+                message.update(kind=WORKSPACE_COMMANDS[prompt.lower()], payload=None)
             else:
                 parts = prompt.split(maxsplit=1)
                 command = parts[0].lower() if parts else ''
-                if command in ('回复', '/reply', '回答', '/answer', '文字问答', '/ask', '搜索会话', '/find'):
+                number = unicodedata.normalize('NFKC', parts[1]) if len(parts) == 2 else ''
+                has_index = number.isascii() and number.isdigit()
+                if command in NUMBERED_COMMANDS and (has_index or command.startswith('/')):
+                    if not has_index:
+                        return self.refusal(message_id, '请先发「工作台」，再使用命令和卡片里的序号。')
+                    message.update(kind=NUMBERED_COMMANDS[command], payload=number)
+                elif command in ('回复', '/reply', '回答', '/answer', '文字问答', '/ask', '搜索会话', '/find'):
                     if len(parts) < 2:
                         self.refusal(message_id, '请在命令后填写内容。发送「帮助」查看用法。')
                         return
@@ -140,6 +152,9 @@ class NativeTransport:
         if message['kind'] in ('latest_answer', 'pending_input', 'answer_input', 'request_status', 'release_wait', 'pending_overview', 'saved_result') and message.get('chat_type') != 'p2p':
             self.refusal(message_id, '请与机器人私聊，查看会话回答或处理待回复问题。')
             return
+        if self.workspace and message['kind'] in ('task', 'reply_text', 'attach', 'attach_list'):
+            if self.workspace.is_opening(chat, message.get('sender_id')):
+                return self.refusal(message_id, '工作台正在切换会话。收到切换确认后再发送新消息。')
         if engine is None and agent == 'codex' and self.config.get('bridge', {}).get('default_agent') != 'codex':
             engine = 'codex'
         if message.get('chat_type') == 'p2p' and engine in ENGINE_COMMANDS.values() and message['kind'] in (
@@ -150,6 +165,8 @@ class NativeTransport:
             engine = 'antigravity'
         if not engine:
             engine = 'codex' if self.codex.wants(message) else 'dsh'
+        if message['kind'].startswith('workspace'):
+            return self.workspace_command(message, engine)
         if message['kind'] == 'request_status':
             return self.request_status(message)
         if message['kind'] == 'pending_overview':
@@ -171,6 +188,11 @@ class NativeTransport:
                     return
         if self.requests and message['kind'] in ('task', 'reply_text'):
             self.requests.register(message, engine)
+        if self.workspace and message['kind'] in ('attach', 'task'):
+            self.workspace.remember(message, engine)
+        self._dispatch(message, engine)
+
+    def _dispatch(self, message, engine):
         if engine == 'antigravity':
             self.antigravity.enqueue(message)
             return
@@ -234,6 +256,66 @@ class NativeTransport:
     def refusal(self, message_id, text):
         # Network calls never run on the SDK receive loop.
         self.enqueue({'type': 'reply', 'message_id': message_id, 'text': text, 'key': 'refusal'})
+
+    def _workspace_card(self, identity, scope, detail=''):
+        view = self.workspace.snapshot(scope, self.routes.get(scope[0]))
+        view['detail'] = detail
+        return self.enqueue({'type': 'reply', 'message_id': identity, 'key': 'workspace', 'view': view})
+
+    def workspace_command(self, message, engine):
+        identity, kind = message['message_id'], message['kind']
+        scope = message['chat_id'], message.get('sender_id')
+        if not self.workspace or message.get('chat_type') != 'p2p' or not all(scope):
+            return self.refusal(identity, '请与机器人私聊使用个人会话工作台。')
+        if kind == 'workspace':
+            return self._workspace_card(identity, scope)
+        if kind == 'workspace_pin_current':
+            self.workspace.remember(message, engine, operation='pin')
+            return self._dispatch({**message, 'kind': 'status', 'payload': None}, engine)
+        shortcut = self.workspace.shortcut(scope, message.get('payload'))
+        if not shortcut:
+            return self.refusal(identity, '找不到工作台里的这个会话。请发「工作台」刷新后再试。')
+        if kind in ('workspace_pin', 'workspace_unpin'):
+            detail = self.workspace.pin(scope, shortcut['id'], enabled=kind == 'workspace_pin')
+            return self._workspace_card(identity, scope, detail)
+        selected = shortcut['engine']
+        enabled = {'dsh': self.codex.dsh_enabled, 'codex': self.codex.enabled,
+                   'antigravity': self.antigravity.enabled}
+        if not enabled.get(selected):
+            return self.refusal(identity, '该会话的续聊接入尚未启用。请在 NotifyHub GUI 检查对应 Agent。')
+        if self.workspace.is_opening(*scope):
+            return self.refusal(identity, '工作台正在切换会话，请等待当前操作完成。')
+        self.workspace.remember(message, selected, operation='open')
+        self._dispatch({**message, 'kind': 'attach', 'payload': shortcut['session_id']}, selected)
+
+    def _capture_workspace_reply(self, response):
+        context = self.workspace.receive(response.get('message_id')) if self.workspace else None
+        if not context:
+            return response
+        scope, engine, operation = context
+        view = response.get('view') or {}
+        session = view.get('session') or {}
+        try:
+            if operation == 'open' and not self.workspace.is_current_open(scope, response['message_id']):
+                return {**response, 'view': None, 'text': '这次切换已过期。请发「工作台」重新打开会话。'}
+            if not session.get('id'):
+                if operation == 'open':
+                    text = response.get('text') or '暂时无法打开这个原会话。'
+                    return {**response, 'view': None, 'text': f'{text} 当前入口未切换。'}
+                return response
+            if view.get('type') == 'bound':
+                self._select_engine(scope[0], engine)
+                identity = self.workspace.touch(scope, engine, session)
+                return {**response, 'view': {**view, 'workspace_shortcut': identity}}
+            if operation == 'pin':
+                identity = self.workspace.touch(scope, engine, session)
+                detail = self.workspace.pin(scope, identity, enabled=True)
+                return {**response, 'key': 'workspace', 'view': {
+                    **self.workspace.snapshot(scope, engine), 'detail': detail}}
+            return response
+        finally:
+            if operation == 'open':
+                self.workspace.finish_open(scope, response['message_id'])
 
     def pending_overview(self, message):
         chat, sender = message['chat_id'], message.get('sender_id')
@@ -304,6 +386,10 @@ class NativeTransport:
             return True
         if response.get('type') != 'reply':
             return False
+        try:
+            response = self._capture_workspace_reply(response)
+        except sqlite3.Error as error:
+            self.logger.warning('Cannot save Feishu workspace shortcut: %s', error)
         identity, key = response.get('message_id'), response.get('key', '')
         view = response.get('view') or {}
         if self.requests and key == 'result':
