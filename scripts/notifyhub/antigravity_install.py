@@ -4,8 +4,9 @@ import sys
 from pathlib import Path
 
 from . import installer
-from .config import ensure_config, load_config
+from .config import ensure_config, load_config, save_config
 from .runtime import hook_command, launcher_path
+from .state import state_lock
 
 
 def install(config_file, continuation=False):
@@ -39,6 +40,23 @@ def install(config_file, continuation=False):
     configure_sidecar(config_file, target)
     print("Antigravity Sidecar 已配置。启动独立 NotifyHub gateway 后发「Antigravity会话」。")
     return 0
+
+
+def disable_completion_notification(config_file):
+    """Keep the Stop hook installed while it also supplies continuation."""
+    config_file = Path(config_file).expanduser().resolve()
+    target = config_file.with_name('gateway.json')
+    if not target.is_file():
+        return False
+    bridge = load_config(target)['bridge']
+    if not bridge['enabled'] or not bridge['antigravity_enabled']:
+        return False
+    with state_lock(config_file):
+        config = load_config(config_file, expand=False)
+        config['antigravity']['enabled'] = False
+        installer._backup(config_file)
+        save_config(config, config_file)
+    return True
 
 
 def configure_sidecar(config_file, target):

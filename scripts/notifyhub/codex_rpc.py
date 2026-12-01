@@ -103,10 +103,13 @@ class CodexRpc:
                 self.pending.pop(identity, None)
 
     def close(self):
-        if self.process:
-            self.process.terminate()
+        if self.process is not None and self.process.poll() is None:
             try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=1)
+            except ProcessLookupError:
+                pass

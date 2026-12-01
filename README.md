@@ -97,7 +97,7 @@ DeepSeek Harness 可通过 Skill 或 DSH Market 接入。在 Skill 的 GUI 选�
 
 #### Windows 上续聊 Antigravity
 
-在 Windows 本机用装有 `lark-oapi>=1.8,<2` 的 Python 启动 NotifyHub GUI。进入 **飞书续聊**，勾选 **Antigravity**、填写白名单并保存。点击 **配置 Antigravity 适配器**，再重新打开 Antigravity。把 GUI 显示的启动命令复制到 PowerShell，并保持该窗口打开。完成一次桌面对话后，在飞书私聊发 **Antigravity会话** 选择原会话。
+在 Windows 本机用装有 `lark-oapi>=1.8,<2` 的 Python 启动 NotifyHub GUI。进入 **飞书续聊**，勾选 **Antigravity**、填写白名单并保存。点击 **配置 Antigravity 适配器**，再重新打开 Antigravity。把 GUI 显示的启动命令复制到 PowerShell 验证，或用 **设为登录时启动** 让网关在下次 Windows 登录后常驻。Antigravity 桌面 App 需要保持运行。在飞书私聊发 **Antigravity会话** 选择原会话。
 
 Windows 网关首版支持 Antigravity。文字问答也可在同一台 Windows 电脑配置，MCP 的 Python 路径使用虚拟环境中的 `Scripts/python.exe`。 [文字问答配置](integrations/dsh-native-bridge/README.md#text-questions)
 
@@ -113,14 +113,16 @@ Windows 网关首版支持 Antigravity。文字问答也可在同一台 Windows 
 - **会话**或 `/sessions` 列出当前 Agent 的会话。用 **Codex会话**、**Antigravity会话**或 **DSH会话**切换入口。
 - 点击 **继续此会话**，或回复序号、发送 `/attach 2` 选中本页第 2 条。用 **上一页**和 **下一页**翻页。
 - **最新回答**或 `/latest` 读取当前原会话最近一条已保存的文字回答。点击 **显示完整回答** 可在原卡展开，长回答可以翻页。
-- **状态**或 `/status` 查看绑定的会话、消息排队情况和宿主报告的运行状态。实时状态无法读取时，卡片会显示最近的已记录状态。
-- **待回复**或 `/pending` 查看可读取的待处理问题。DeepSeek Harness 的普通选择题进入可续答状态后，可点选项或按卡片里的格式发送 **回答**。
+- **状态**或 `/status` 查看当前会话。**消息状态**或 `/requests` 查看最近 5 条续聊消息的执行和飞书送达状态。回复原消息发送「消息状态」可查询单条。
+- 结果已经保存时可点 **查看已保存回答**，或回复原消息发送同名命令。旧请求卡住时可发 **结束等待** 解除提交结果不明的等待。这个操作会保留原记录，桌面已收到的任务仍由桌面继续处理。
+- **待回复**或 `/pending` 查看当前会话的问题。**待回复总览**按 Agent 查看各自已绑定会话。DeepSeek Harness 的普通选择题进入可续答状态后，可点选项或按卡片里的格式发送 **回答**。
+- **搜索会话 关键词**或 `/find 关键词` 搜索当前 Agent 的历史会话。Codex 按标题搜索，Antigravity 和 DeepSeek Harness 也可按可读的项目目录匹配。
 - **文字问答 你的任务** 或 `/ask 你的任务` 用于 Codex 和 Antigravity。配置文字问答工具后，题目和选项会以飞书消息出现。直接回复 `A`、`B` 或 `C`，正在等待的原会话继续执行。 [配置文字问答](integrations/dsh-native-bridge/README.md#text-questions)
 - 选中会话后，直接发送内容就能继续聊。用 **回复 原文** 或 `/reply 原文` 把「1」或「状态」当作普通消息发送。Codex 和 Antigravity 的阻塞式选择，以及各 Agent 的权限审批，在原桌面会话处理。
 - 单条续聊提问默认最多 5000 字符，结果卡默认预览 3000 字符。
 
 <a id="google-antigravity实验性"></a>
-Antigravity 的飞书输入通过托管 Sidecar 送入桌面会话，桌面可能以 `Message from System` 展示。回复会匹配该轮输入。目标会话至少完成一轮后会出现在列表中。
+Antigravity 的飞书输入通过托管 Sidecar 送入桌面会话，桌面可能以 `Message from System` 展示。回复按原会话中的该轮输入进行匹配。列表会读取桌面本机的会话摘要和 NotifyHub 已记录的会话。
 
 <a id="updates"></a>
 ## 更新 NotifyHub
@@ -142,7 +144,7 @@ python3 ~/.agents/skills/notifyhub/scripts/notifyhub.py update --apply
 ## 常见问题
 
 - **飞书有通知，发消息没回应**
-  检查网关、私聊 `open_id` 白名单和接收消息事件。保持目标桌面 App 运行。
+  在 GUI 的 **飞书续聊 → 续聊自检** 核对长连接、最近回调和对应的适配器。检查网关、私聊 `open_id` 白名单和接收消息事件。保持目标桌面 App 运行。
 - **收到卡片但没按钮**
   向机器人发 **帮助**获取续聊菜单，检查 GUI 的按钮开关是否已生效，并核对独立的 `card.action.trigger` 回调订阅。
 - **通知晚到或漏发**

@@ -40,6 +40,12 @@ try {
   assert.equal(result.message_id, 'phone-1');
   controller.dispose();
   controller = new NativeController(ctx, options);
+  await controller.receive({ type: 'sync_results' });
+  assert.deepEqual(outputs.at(-1), result);
+  await controller.receive({ type: 'delivery', request_id: 'phone-1', key: 'result', status: 'stored' });
+  const delivered = outputs.length;
+  await controller.receive({ type: 'sync_results' });
+  assert.equal(outputs.length, delivered);
   await controller.receive(input('phone-1', 'task', ['dsh', '重启后重投']));
   assert.equal(inputs.length, 1);
   await controller.receive({ type: 'delivery', request_id: 'phone-1', key: 'result', status: 'unknown' });
@@ -62,6 +68,10 @@ try {
   await controller.receive(input('expired-list', 'task', ['dsh', '会话']));
   controller.cache.get('chat').expiresAt = 0;
   await controller.receive(input('expired-choice', 'task', ['dsh', '1']));
+  assert(outputs.at(-1).text.includes('已过期'));
+  await controller.receive(input('expired-explicit-list', 'attach_list'));
+  controller.cache.get('chat').expiresAt = 0;
+  await controller.receive(input('expired-attach', 'attach', '1'));
   assert(outputs.at(-1).text.includes('已过期'));
   assert.equal(inputs.length, 2);
   // Crash between ledger write and followup must never auto-execute on restart.
@@ -132,6 +142,21 @@ try {
   assert.equal(outputs.at(-1).view.question_ref, undefined);
   assert(closedObservations > 0);
   assert.equal(inputs.length, 2);
+
+  await controller.receive(phone('clear-wait', 'release_wait'));
+  assert.equal(controller.data.requests['phone-4'].state, 'abandoned');
+  agent.followup = value => inputs.push(value);
+  await controller.receive(phone('proactive-question', 'task', ['dsh', '请问一个问题']));
+  handlers.get('agent/inbox/claimed')({ agent, message: inputs.at(-1), turn: 6 });
+  active = [{ callId: 'phone-ask', state: 'continued', questions: [question] }];
+  const waitingRequest = controller.data.requests['proactive-question'];
+  controller.onEvent(session, { type: 'tool/call', data: { name: 'ask_user_question', turn: 6, callId: 'phone-ask' } });
+  await controller.remindQuestion(waitingRequest, 'phone-ask');
+  await controller.remindQuestion(waitingRequest, 'phone-ask');
+  const notices = outputs.filter(value => value.key?.startsWith('dsh-question:'));
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].message_id, 'proactive-question');
+  assert.equal(notices[0].view.questions[0].question, question.question);
 
   controller.dispose();
   console.log('native bridge controller: ok');

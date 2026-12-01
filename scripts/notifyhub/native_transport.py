@@ -3,6 +3,7 @@ import json
 from hashlib import sha256
 from pathlib import Path
 import queue
+import sqlite3
 import sys
 import threading
 import time
@@ -11,6 +12,7 @@ import unicodedata
 from .bridge_cli import _acquire_instance_lock
 from .channels import feishu_app
 from .config import DEFAULT_CONFIG, load_config
+from .continuation_state import ContinuationState
 from .feishu_listener import FeishuListener
 from .installer import _write
 from .log import get_logger
@@ -19,7 +21,7 @@ from .native_actions import CardActions
 from .notification_answers import ACTION as NOTIFICATION_ANSWER, NotificationAnswers, answer_pages
 from .sanitize import clean
 from .codex_bridge import CodexBridge
-from .antigravity_bridge import AntigravityBridge
+from .antigravity_bridge import AntigravityBridge, sidecar_heartbeat
 from .bridge import is_allowed
 from .feishu_listener import SeenMessages
 from .state import state_lock
@@ -29,6 +31,10 @@ SESSION_QUERIES = {
     '状态': 'status',
     '最新回答': 'latest_answer', '最近回答': 'latest_answer', '/latest': 'latest_answer',
     '待回复': 'pending_input', '/pending': 'pending_input',
+    '待回复总览': 'pending_overview', '/pending-all': 'pending_overview',
+    '消息状态': 'request_status', '/requests': 'request_status',
+    '查看已保存回答': 'saved_result', '/result': 'saved_result',
+    '结束等待': 'release_wait', '/release-wait': 'release_wait',
 }
 ENGINE_COMMANDS = {'codex会话': 'codex', 'dsh会话': 'dsh', 'antigravity会话': 'antigravity'}
 
@@ -37,8 +43,14 @@ class NativeTransport:
     def __init__(self, config, logger, emit, questions=None):
         self.config, self.logger, self.emit = config, logger, emit
         self.questions = questions
+        app_id = config.get('channels', {}).get('feishu_app', {}).get('app_id', '')
+        self.requests = ContinuationState(app_id) if app_id else None
         self.targets = {}
         self.chat_types = {}
+        self.dsh_connected = lambda: False
+        self.last_callback = 0
+        self.next_health = 0
+        self.next_antigravity_check = 0
         self.card_replies = {}
         self.help_image_key = None
         self.help_image_retry_at = 0.0
@@ -51,11 +63,12 @@ class NativeTransport:
         self.notification_answers = NotificationAnswers(config.get('channels', {}).get('feishu_app', {}).get('app_id', ''))
         self.listener = FeishuListener(config, self.inbound, logger, reply=self.refusal, card_action=self.handle_card_action)
         self.outbound = queue.Queue(maxsize=256)
-        self.codex = CodexBridge(config, self.enqueue, logger, state_path=bridge.get('codex_ledger_path'), questions=questions)
+        self.codex = CodexBridge(config, self.enqueue, logger, state_path=bridge.get('codex_ledger_path'), questions=questions, recover_results=bool(self.requests))
         self.antigravity = AntigravityBridge(config, self.enqueue, logger, questions=questions)
         if questions is not None:
             questions.send = self.enqueue
-        app_id = config.get('channels', {}).get('feishu_app', {}).get('app_id', '')
+            if self.requests:
+                questions.progress = self.requests.progress
         self.routes_path = (Path.home() / '.local/state/notifyhub' / f'feishu-routes-{sha256(app_id.encode()).hexdigest()}.json'
                             if app_id else None)
         try:
@@ -69,8 +82,6 @@ class NativeTransport:
     def _select_engine(self, chat, engine):
         if self.routes.get(chat) == engine:
             return
-        if self.questions:
-            self.questions.forget(chat=chat, other_than=engine)
         self.routes[chat] = engine
         if self.routes_path:
             try:
@@ -110,12 +121,14 @@ class NativeTransport:
             else:
                 parts = prompt.split(maxsplit=1)
                 command = parts[0].lower() if parts else ''
-                if command in ('回复', '/reply', '回答', '/answer', '文字问答', '/ask'):
+                if command in ('回复', '/reply', '回答', '/answer', '文字问答', '/ask', '搜索会话', '/find'):
                     if len(parts) < 2:
                         self.refusal(message_id, '请在命令后填写内容。发送「帮助」查看用法。')
                         return
                     prompt = parts[1]
-                    if command in ('回复', '/reply'):
+                    if command in ('搜索会话', '/find'):
+                        message.update(kind='attach_list', payload={'search': prompt[:100], 'page': 0})
+                    elif command in ('回复', '/reply'):
                         message.update(kind='reply_text', payload=[agent, prompt])
                     elif command in ('文字问答', '/ask'):
                         message.update(kind='reply_text', payload=[agent, prompt], ask_in_feishu=True)
@@ -124,7 +137,7 @@ class NativeTransport:
         if message['kind'] in ('task', 'reply_text', 'answer_input') and len(prompt) > self.prompt_limit:
             self.refusal(message_id, f'这条提问有 {len(prompt)} 个字符，超过 {self.prompt_limit} 字符上限。请分段发送。')
             return
-        if message['kind'] in ('latest_answer', 'pending_input', 'answer_input') and message.get('chat_type') != 'p2p':
+        if message['kind'] in ('latest_answer', 'pending_input', 'answer_input', 'request_status', 'release_wait', 'pending_overview', 'saved_result') and message.get('chat_type') != 'p2p':
             self.refusal(message_id, '请与机器人私聊，查看会话回答或处理待回复问题。')
             return
         if engine is None and agent == 'codex' and self.config.get('bridge', {}).get('default_agent') != 'codex':
@@ -137,6 +150,12 @@ class NativeTransport:
             engine = 'antigravity'
         if not engine:
             engine = 'codex' if self.codex.wants(message) else 'dsh'
+        if message['kind'] == 'request_status':
+            return self.request_status(message)
+        if message['kind'] == 'pending_overview':
+            return self.pending_overview(message)
+        if message['kind'] == 'saved_result':
+            return self.saved_result(message_id, chat, message.get('sender_id'), message.get('parent_id'))
         if message.get('ask_in_feishu') and (not self.questions or engine == 'dsh' or message.get('chat_type') != 'p2p'):
             self.refusal(message_id, '文字问答需要独立网关。请在机器人私聊选中 Codex 或 Antigravity 会话。')
             return
@@ -150,6 +169,8 @@ class NativeTransport:
                     self.enqueue({'type': 'reply', 'message_id': message_id,
                                   'key': 'question-choice' if choice else 'question-reminder', 'text': result})
                     return
+        if self.requests and message['kind'] in ('task', 'reply_text'):
+            self.requests.register(message, engine)
         if engine == 'antigravity':
             self.antigravity.enqueue(message)
             return
@@ -174,6 +195,8 @@ class NativeTransport:
         chat = getattr(context, 'open_chat_id', '')
         parent = getattr(context, 'open_message_id', '')
         value = getattr(getattr(event, 'action', None), 'value', None)
+        if parent and is_allowed(sender, self.config):
+            self.last_callback = time.time()
         if isinstance(value, dict) and value.get('kind') == NOTIFICATION_ANSWER:
             card = self.notification_answers.card(value, chat, parent) if self.buttons_enabled and sender else None
             if card is None:
@@ -186,6 +209,15 @@ class NativeTransport:
         request_id = 'card:' + value['nonce']
         if not self.card_seen.check_and_add(request_id):
             return toast('已收到这次操作，请查看回复。')
+        if value['kind'] in ('request_status', 'saved_result'):
+            self.targets[request_id] = chat
+            self.card_replies[request_id] = parent
+            if value['kind'] == 'saved_result':
+                self.saved_result(request_id, chat, sender, value['payload'])
+            else:
+                self.request_status({'message_id': request_id, 'chat_id': chat, 'sender_id': sender,
+                                     'payload': value['payload']})
+            return toast('已收到，正在查询。')
         if value['kind'] == 'view_answer':
             card = self._answer_card(chat, value['payload'])
             if card is None:
@@ -195,7 +227,7 @@ class NativeTransport:
         engine = value.get('engine', 'dsh')
         self.inbound(kind=value['kind'], payload=value['payload'], message_id=request_id,
                      chat_id=chat, sender_id=sender,
-                     chat_type=self.chat_types.get(chat, 'p2p' if engine in ('codex', 'antigravity') else ''),
+                     chat_type=self.chat_types.get(chat, 'p2p' if engine in ('codex', 'antigravity', 'current') else ''),
                      engine=None if engine == 'current' else engine)
         return toast('已收到，正在处理。')
 
@@ -203,10 +235,88 @@ class NativeTransport:
         # Network calls never run on the SDK receive loop.
         self.enqueue({'type': 'reply', 'message_id': message_id, 'text': text, 'key': 'refusal'})
 
-    def enqueue(self, response):
+    def pending_overview(self, message):
+        chat, sender = message['chat_id'], message.get('sender_id')
+        identity = message['message_id']
+        target = self.card_replies.get(identity, identity)
+        waiting = self.questions.pending_for(chat, sender) if self.questions else None
+        engines = [('codex', self.codex.enabled, self.codex.enqueue),
+                   ('dsh', self.codex.dsh_enabled, self.emit),
+                   ('antigravity', self.antigravity.enabled, self.antigravity.enqueue)]
+        if not any(enabled for _, enabled, _ in engines):
+            return self.refusal(identity, '当前没有启用的续聊 Agent。')
+        for engine, enabled, send in engines:
+            if not enabled:
+                continue
+            query_id = f'{identity}:pending:{engine}'
+            self.targets[query_id] = chat
+            self.card_replies[query_id] = target
+            if waiting and waiting.turn.engine == engine:
+                self.enqueue({'type': 'reply', 'message_id': query_id, 'key': 'question-reminder', 'text': waiting.text()})
+            else:
+                send({**message, 'type': 'message', 'message_id': query_id, 'kind': 'pending_input', 'payload': None})
+
+    def request_status(self, message):
+        identity = message.get('payload') or message.get('parent_id')
+        rows = self.requests.lookup(message['chat_id'], message.get('sender_id'), identity) if self.requests else []
+        if not rows:
+            self.refusal(message['message_id'], '没有查到这条续聊记录。可直接发送「消息状态」查看近期请求。')
+            return
+        self.enqueue({'type': 'reply', 'message_id': message['message_id'], 'key': 'request-status',
+                      'view': {'type': 'request_status', 'requests': [
+                          {**row, 'result': bool(row['result']),
+                           'session': json.loads(row['session']) if row['session'] else {}}
+                          for row in rows]}})
+
+    def saved_result(self, message_id, chat, sender, identity):
+        rows = self.requests.lookup(chat, sender, identity) if self.requests else []
+        row = next((row for row in rows if row['result']), None)
+        if row is None:
+            self.refusal(message_id, '没有可读取的已保存结果。可发「消息状态」查看进度。')
+            return
+        result = json.loads(row['result'])
+        view = result.get('view')
+        self.enqueue({'type': 'reply', 'message_id': message_id, 'key': 'saved-result',
+                      'text': result.get('text', ''), 'view': view})
+
+    def receive_dsh(self, response):
+        if response.get('type') == 'progress' and self.requests:
+            self.requests.progress(response['request_id'], response['phase'], response.get('session'))
+        elif response.get('type') == 'reply':
+            if self.requests and response.get('key', '').startswith('dsh-question:'):
+                identity = response['message_id']
+                route = self.requests.target(identity, 'dsh')
+                if not route or route['chat_type'] != 'p2p' or not is_allowed(route['sender'], self.config):
+                    return
+                self.targets[identity] = route['chat']
+                self.requests.progress(identity, 'waiting_input', (response.get('view') or {}).get('session'))
+            if (self.requests and response.get('key') == 'result'
+                    and self.requests.store_result(response, 'dsh')):
+                self.emit({'type': 'delivery', 'request_id': response['message_id'], 'key': 'result', 'status': 'stored'})
+                return
+            self.enqueue(response, engine='dsh')
+
+    def enqueue(self, response, engine=None):
+        if response.get('type') == 'progress' and self.requests:
+            identity, phase = response['request_id'], response['phase']
+            if phase != 'running' or not self.questions or not self.questions.is_waiting(identity):
+                self.requests.progress(identity, phase, response.get('session'))
+            return True
         if response.get('type') != 'reply':
             return False
-        if response.get('key') != 'refusal' and response.get('message_id') not in self.targets:
+        identity, key = response.get('message_id'), response.get('key', '')
+        view = response.get('view') or {}
+        if self.requests and key == 'result':
+            if self.requests.store_result(response, engine):
+                return True
+            return False
+        if self.requests and key in ('accepted', 'uncertain', 'rejected', 'error', 'busy', 'offline', 'blocked', 'reply'):
+            phase = {'accepted': 'queued', 'uncertain': 'unknown', 'reply': 'not_submitted'}.get(key, key)
+            self.requests.progress(identity, phase, view.get('session'))
+        if self.questions and view.get('type') == 'bound' and identity in self.targets:
+            selected = view.get('engine', 'dsh').lower()
+            self.questions.forget(chat=self.targets[identity], other_than=selected)
+        if key != 'refusal' and identity not in self.targets:
             self.logger.warning('native transport rejected reply to an unknown message')
             return False
         try:
@@ -222,6 +332,8 @@ class NativeTransport:
             if status != 'delivered' and response['key'].startswith('question:') and self.questions:
                 self.questions.forget(message_id=response['message_id'], status='unavailable')
             return
+        if response.get('_durable'):
+            self.requests.finish_delivery(response['message_id'], status)
         receipt = {'type': 'delivery', 'request_id': response.get('request_id'), 'key': response.get('key'), 'status': status}
         if (response.get('view') or {}).get('engine') == 'Antigravity' and response.get('key') == 'result':
             self.antigravity.receipt(response['message_id'], status)
@@ -262,14 +374,57 @@ class NativeTransport:
             return build_full_answer_card(view, pages, page, answer_id, action_value)
         return None
 
+    def _persist_antigravity(self, response, request):
+        if request.get('app_id') == self.antigravity.app_id:
+            self.requests.register({'message_id': response['message_id'], 'chat_id': response['chat_id'],
+                                    'sender_id': request.get('sender_id'), 'chat_type': 'p2p'}, 'antigravity')
+        return self.requests.store_result(response, 'antigravity')
+
+    def _health(self):
+        if not self.requests or time.monotonic() < self.next_health:
+            return
+        self.next_health = time.monotonic() + 5
+        self.requests.health({
+            'gateway': time.time(), 'feishu': self.listener.last_frame_wall,
+            'callback': self.last_callback, 'dsh_connected': self.dsh_connected(),
+            'antigravity': sidecar_heartbeat() if self.antigravity.enabled else 0,
+            'codex_ok': self.codex.rpc_ok, 'codex_checked': self.codex.rpc_checked,
+            'questions': self.questions is not None,
+        })
+
+    def _ready_result(self):
+        if not self.requests:
+            return None
+        if self.antigravity.enabled and self.next_antigravity_check <= time.monotonic():
+            self.next_antigravity_check = time.monotonic() + 2
+            try:
+                self.antigravity.reconcile()
+                self.antigravity.take_result(self.targets, persist=self._persist_antigravity)
+            except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+                self.logger.warning('Antigravity result check failed: %s', error)
+        claimed = self.requests.claim_result()
+        if not claimed:
+            return None
+        row, response = claimed
+        if not is_allowed(row['sender'], self.config) or not row['id'].startswith('om_'):
+            self.requests.finish_delivery(row['id'], 'not_sent')
+            return None
+        return {**response, 'chat_id': row['chat'], '_durable': True}
+
     def _send_loop(self):
         while True:
-            if self.buttons_enabled:
+            if self.buttons_enabled and (not self.requests or
+                                         self.listener.last_frame_wall and time.monotonic() - self.listener.last_frame_at < 300):
                 self.notification_answers.heartbeat()
             try:
-                response = self.outbound.get(timeout=2)
+                self._health()
+                response = self._ready_result()
+                if response is None:
+                    response = self.outbound.get(timeout=2)
             except queue.Empty:
                 self.actions.prune_answers()
+                if self.requests:
+                    continue
                 try:
                     response = self.antigravity.take_result(self.targets)
                 except (OSError, ValueError) as error:
@@ -277,6 +432,10 @@ class NativeTransport:
                     continue
                 if response is None:
                     continue
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.logger.warning('Cannot recover continuation results: %s', error)
+                time.sleep(2)
+                continue
             status = 'unknown'
             try:
                 app = self.config['channels']['feishu_app']
@@ -291,6 +450,8 @@ class NativeTransport:
                     key += ':' + message_id
                 if response.get('view'):
                     view = response['view']
+                    if response.get('_durable'):
+                        view = {**view, 'request_id': message_id}
                     action_value = None
                     answer_id = None
                     if self.buttons_enabled:
@@ -315,7 +476,7 @@ class NativeTransport:
                 status = 'delivered'
             try:
                 self.receipt(response, status)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, sqlite3.Error) as error:
                 self.logger.warning('cannot record native delivery outcome: %s', error)
 
 
@@ -341,12 +502,15 @@ def cmd_native_transport(args):
     handshake = sys.stdin.readline()
     if not handshake or json.loads(handshake).get('type') != 'ready':
         return 1
+    transport.dsh_connected = lambda: True
+    emit({'type': 'sync_results'})
     transport.worker.start()
+    transport.codex.start()
     transport.listener.start()
     try:
         for line in sys.stdin:
             try:
-                transport.enqueue(json.loads(line))
+                transport.receive_dsh(json.loads(line))
             except (ValueError, TypeError) as error:
                 logger.warning('invalid native bridge frame: %s', error)
     finally:

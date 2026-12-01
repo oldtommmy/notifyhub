@@ -15,7 +15,7 @@ def clean_user_input(text):
     return match.group(1).strip() if match else text.strip()
 
 
-def session_metadata(conversation, *, include_status=False):
+def _query_summaries(read):
     path = Path.home() / ".gemini/antigravity/conversation_summaries.db"
     sidecars = [path.with_name(path.name + suffix) for suffix in ("-wal", "-journal")]
     for extra in ("", "&immutable=1"):
@@ -24,18 +24,48 @@ def session_metadata(conversation, *, include_status=False):
         try:
             with sqlite3.connect(path.as_uri() + "?mode=ro" + extra, uri=True, timeout=1) as db:
                 db.row_factory = sqlite3.Row
-                columns = ["title"]
-                if include_status:
-                    available = {row["name"] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
-                    columns.extend(name for name in ("status", "not_fully_idle", "killed") if name in available)
-                row = db.execute(f"SELECT {', '.join(columns)} FROM conversation_summaries WHERE conversation_id = ?",
-                                 (conversation,)).fetchone()
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
+                result = read(db, columns)
                 if extra and any(sidecar.exists() for sidecar in sidecars):
                     break
-                return dict(row) if row else {}
+                return result
         except sqlite3.Error:
             continue
-    return {}
+    return None
+
+
+def session_metadata(conversation, *, include_status=False):
+    def read(db, available):
+        columns = ["title"]
+        if include_status:
+            columns.extend(name for name in ("status", "not_fully_idle", "killed", "step_count", "last_modified_time")
+                           if name in available)
+        row = db.execute(f"SELECT {', '.join(columns)} FROM conversation_summaries WHERE conversation_id = ?",
+                         (conversation,)).fetchone()
+        return dict(row) if row else {}
+    return _query_summaries(read) or {}
+
+
+def session_summaries(query, limit, offset):
+    def read(db, available):
+        columns = [name for name in ("conversation_id", "title", "last_modified_time", "workspace_uris",
+                                     "status", "not_fully_idle", "killed") if name in available]
+        clauses, params = [], []
+        for name, value in (("parent_conversation_id", ""), ("nesting_depth", 0)):
+            if name in available:
+                clauses.append(f"COALESCE({name}, ?) = ?")
+                params.extend((value, value))
+        if query:
+            fields = ("title", "conversation_id", "workspace_uris")
+            matches = [f"INSTR(LOWER({name}), LOWER(?)) > 0" for name in fields if name in available]
+            clauses.append("(" + " OR ".join(matches) + ")")
+            params.extend(query for _ in matches)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        order = "last_modified_time DESC, " if "last_modified_time" in available else ""
+        return [dict(row) for row in db.execute(
+            f"SELECT {', '.join(columns)} FROM conversation_summaries{where} ORDER BY {order}conversation_id LIMIT ? OFFSET ?",
+            [*params, limit, offset])]
+    return _query_summaries(read) or []
 
 
 def turn_text(path):

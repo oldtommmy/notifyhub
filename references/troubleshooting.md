@@ -137,3 +137,12 @@ Hooks sharing a state file now serialize their read/check/send/save operation
 with a file lock. Feishu requests also carry a stable UUID for the same event
 and receiver (the API deduplicates matching UUIDs within one hour). The local
 state retains its existing bounded window of 1,000 event keys.
+
+
+### Desktop finished, but the continuation reply is missing
+
+In the robot private chat, send **消息状态** on its own for recent requests, or reply to the original phone message with **消息状态** for that request. Use **查看已保存回答** if NotifyHub has already recorded the result. The gateway can resume delivery after a restart when a recorded result had no prior send attempt. An interrupted attempt is shown as **送达待确认**.
+
+Use **飞书续聊 → 续聊自检** to check whether the gateway has recently received Feishu frames, whether a card callback has arrived, and whether the relevant desktop adapter is connected. The Codex check shows the most recent local RPC result. Send **Codex会话** to run a new query.
+
+If the original submission remains uncertain, check the desktop chat before sending the question again. **结束等待** releases the local wait and preserves the record. Desktop work previously accepted by the host can continue. To turn off Antigravity completion notifications while using continuation, clear **发送完成通知** under **Agent 接入**. Its Stop hook also supplies continuation results.

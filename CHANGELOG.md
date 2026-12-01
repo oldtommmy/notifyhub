@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Recover saved desktop continuation results across gateway restarts and dsh
+  adapter reconnects. Keep uncertain deliveries available for manual retrieval.
+- Reconnect Codex RPC after failures, isolate failed session reads and suppress
+  the completion hook when NotifyHub can correlate the exact continuation turn.
+- Reconcile missed Antigravity Stop hooks against completed desktop records,
+  discover historical sessions and offer optional Windows logon startup.
+- Add Feishu request status, saved-result retrieval, pending-question overview,
+  session search and a continuation health panel in the GUI.
+
 - Read piped stdio as UTF-8. On Windows the locale codec turned Feishu replies,
   completion notifications and hook payloads into mojibake, and undecodable
   bytes raised `surrogates not allowed` and dropped the message.

@@ -36,7 +36,7 @@ class DshConnection:
                     self.client = None
         if frame.get('type') == 'message':
             self.transport.enqueue({'type': 'reply', 'message_id': frame['message_id'],
-                                    'text': 'dsh 原会话未连接。请打开 dsh 桌面 App。Codex 和 Antigravity 可独立使用。'})
+                                    'key': 'offline', 'text': 'dsh 原会话未连接。请打开 dsh 桌面 App。Codex 和 Antigravity 可独立使用。'})
 
     def serve(self, path):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
@@ -52,8 +52,7 @@ class DshConnection:
                     with client, client.makefile('r', encoding='utf-8') as stream:
                         for line in stream:
                             frame = json.loads(line)
-                            if frame.get('type') == 'reply':
-                                self.transport.enqueue(frame)
+                            self.transport.receive_dsh(frame)
                 except (OSError, ValueError):
                     pass
                 finally:
@@ -90,11 +89,16 @@ def run_gateway(config_file):
                 questions = None
         transport = NativeTransport(config, logger, connection.emit, questions=questions)
         connection.transport = transport
+        transport.dsh_connected = lambda: connection.client is not None
         if not WINDOWS:
             threading.Thread(target=connection.serve, args=(path,), daemon=True).start()
         transport.worker.start()
+        transport.codex.start()
         transport.listener.start()
-        print('NotifyHub gateway started', flush=True)
+        if sys.stdout is not None:
+            print('NotifyHub gateway started', flush=True)
+        else:
+            logger.info('NotifyHub gateway started')
         while True:
             time.sleep(10)
             if not transport.listener._thread.is_alive() or not transport.worker.is_alive():
@@ -131,7 +135,7 @@ def run_dsh_client(config):
                 frame = json.loads(line)
             except ValueError:
                 continue
-            # Replies are never replayed after an uncertain disconnection.
+            # Only completed results are offered again by the desktop ledger.
             with connection.lock:
                 client = connection.client
                 if client is not None:
@@ -148,6 +152,7 @@ def run_dsh_client(config):
                 client.connect(str(socket_path(config)))
                 with connection.lock:
                     connection.client = client
+                print('NHBRIDGE:' + json.dumps({'type': 'sync_results'}), flush=True)
                 with client.makefile('r', encoding='utf-8') as stream:
                     for line in stream:
                         frame = json.loads(line)

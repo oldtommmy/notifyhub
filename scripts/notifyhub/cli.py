@@ -69,6 +69,11 @@ def _process_hook(args):
         logger.error("invalid hook payload: %s", error)
         return 0
 
+    if args.source == 'codex' and not args.dry_run:
+        from .codex_bridge import owns_hook_turn
+        if owns_hook_turn(payload, config, _config_target(args)):
+            return 0
+
     track_antigravity = args.source == "antigravity" and config["antigravity"].get("track_sessions") and not args.dry_run
     try:
         adapter = get_adapter(args.source)
@@ -223,6 +228,11 @@ def cmd_install_hooks(args):
 
 def cmd_uninstall_hooks(args):
     target = args.target
+    if target == 'antigravity' and (not args.events or 'Stop' in args.events.split(',')):
+        from .antigravity_install import disable_completion_notification
+        if disable_completion_notification(_config_target(args)):
+            print('已关闭 Antigravity 完成通知。续聊仍会使用 Stop hook。')
+            return 0
     path = installer.target_path(target)
     result = installer.uninstall_hooks(
         path,

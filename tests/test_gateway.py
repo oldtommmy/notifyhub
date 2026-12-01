@@ -75,7 +75,7 @@ class GatewayTests(unittest.TestCase):
             path = Path(temp) / 'gateway.sock'
             connection = DshConnection()
             replies = []
-            connection.transport = SimpleNamespace(enqueue=replies.append)
+            connection.transport = SimpleNamespace(receive_dsh=replies.append)
             threading.Thread(target=connection.serve, args=(path,), daemon=True).start()
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 # The socket path exists before its permissions are set and listen() starts.

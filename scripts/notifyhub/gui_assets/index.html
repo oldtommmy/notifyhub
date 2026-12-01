@@ -195,6 +195,7 @@
                 <div class="button-row">
                   <button class="btn ghost" id="gatewayStart" type="button">启动网关</button>
                   <button class="btn ghost" id="gatewayStop" type="button" hidden>停止网关</button>
+                  <button class="btn ghost" id="windowsStartup" type="button" hidden>设为登录时启动</button>
                 </div>
                 <p class="hint" id="gatewayNote" aria-live="polite"></p>
                 <code id="gatewayCommand" hidden></code>
@@ -209,6 +210,13 @@
                   </div>
                 </details>
               </div>
+              <details class="disclosure" open>
+                <summary>续聊自检</summary>
+                <div class="disclosure-body">
+                  <dl class="metrics" id="continuationHealth" aria-live="polite"></dl>
+                  <button class="btn ghost small" id="continuationRefresh" type="button">刷新状态</button>
+                </div>
+              </details>
               <details class="disclosure">
                 <summary>飞书事件与回调配置</summary>
                 <div class="disclosure-body">

@@ -64,7 +64,10 @@ def help_elements(view, action_value, logo_key=None):
         ('上一页 · 下一页', '翻动会话列表'),
         ('状态 · /status', '查看当前会话和运行状态'),
         ('最新回答 · /latest', '查看当前会话最近的文字回答'),
-        ('待回复 · /pending', '查看正在等待你处理的问题'),
+        ('待回复 · /pending', '查看当前会话的问题'),
+        ('待回复总览', '查看各 Agent 已绑定会话的待处理问题'),
+        ('消息状态 · /requests', '查看近期续聊消息的执行和送达状态'),
+        ('搜索会话 关键词', '搜索当前 Agent 的历史会话'),
         ('回复 原文 · /reply 原文', '把原文发给会话，例如「回复 1」'),
     )
     if view.get('text_questions'):
@@ -84,6 +87,8 @@ def help_elements(view, action_value, logo_key=None):
                 button('查看当前会话', action_value('status', '', 'current')),
                 button('最新回答', action_value('latest_answer', '', 'current')),
                 button('待回复', action_value('pending_input', '', 'current')),
+                button('消息状态', action_value('request_status', '', 'current')),
+                button('待回复总览', action_value('pending_overview', '', 'current')),
             ]},
             {'tag': 'note', 'elements': [
                 {'tag': 'plain_text', 'content': '在列表点「继续此会话」，在回答卡片可点「切回此会话」。'},
@@ -121,20 +126,48 @@ def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None,
     if kind == 'help':
         title = HELP_TITLE
         elements = help_elements(view, action_value, logo_key)
+    elif kind == 'request_status':
+        title = '续聊消息状态'
+        phases = {'received': '已接收', 'queued': '已排队', 'running': '正在运行',
+                  'waiting_input': '等待回复', 'waiting_approval': '等待桌面审批', 'unknown': '提交待确认', 'finished': '原会话已结束',
+                  'abandoned': '已结束等待', 'rejected': '提交被拒绝', 'error': '处理异常',
+                  'busy': '队列已满', 'offline': '桌面未连接', 'blocked': '前一条消息尚未完成',
+                  'not_submitted': '未提交'}
+        deliveries = {'pending': '等待发送', 'attempting': '正在发送', 'unknown': '送达待确认',
+                      'delivered': '已送达', 'not_sent': '未发送'}
+        engines = {'codex': 'Codex', 'dsh': 'DeepSeek Harness', 'antigravity': 'Antigravity'}
+        for row in view['requests']:
+            name = engines[row['engine']]
+            session_title = row['session'].get('title') or '桌面会话'
+            date = datetime.fromtimestamp(row['created']).astimezone().strftime('%m-%d %H:%M:%S')
+            delivery = ' · 飞书' + deliveries[row['delivery']] if row['delivery'] in deliveries else ''
+            elements.append(markdown(f"**{name} · {escape(session_title)}**\n{date} · {phases.get(row['phase'], '状态待确认')}{delivery}"))
+            if action_value and row['result']:
+                elements.append({'tag': 'action', 'actions': [
+                    button('查看已保存回答', action_value('saved_result', row['id'], 'current')),
+                ]})
+        elements.append(markdown('发「消息状态」刷新。提交待确认时，可在对应会话发「结束等待」。'))
     elif kind == 'sessions':
         title = '选择要继续的会话'
         rows = view.get('sessions') or []
+        if view.get('search'):
+            elements.append(markdown(f"搜索结果 · {escape(view['search'])}"))
         elements.append(markdown('**回复序号即可切换**，例如回复「2」。选择在 5 分钟内有效。'))
         for index, row in enumerate(rows):
             elements.append({'tag': 'hr'})
             current = ' · 当前会话' if row.get('current') else ''
-            elements.append(markdown(f"**{index + 1} · {escape(row.get('title'))}**{current}\n{session_details(row)}"))
+            timestamp = row.get('updated') or (row.get('updatedAt') or 0)
+            if isinstance(timestamp, (int, float)) and timestamp > 10_000_000_000:
+                timestamp /= 1000
+            stamp = datetime.fromtimestamp(timestamp).astimezone().strftime('%m-%d %H:%M') if isinstance(timestamp, (int, float)) and timestamp > 0 else ''
+            activity = f'\n最近活动 {stamp}' if stamp else ''
+            elements.append(markdown(f"**{index + 1} · {escape(row.get('title'))}**{current}\n{session_details(row)}{activity}"))
             if action_value:
                 elements.append({'tag': 'action', 'actions': [button('继续此会话', action_value('attach', row['id']), 'primary')]})
         if not rows:
             hint = ('先在 Antigravity 桌面完成一轮对话，再发「Antigravity会话」。'
                     if view.get('engine') == 'Antigravity' else '请先在桌面打开一个对话，再发「会话」。')
-            elements.append(markdown('暂无可读取的会话。' + hint))
+            elements.append(markdown('没有找到匹配的会话。' if view.get('search') else '暂无可读取的会话。' + hint))
         elements.append(markdown((f"共 {view['total']} 个主会话 · " if view.get('total') is not None else '') + f"第 {view.get('page', 0) + 1} 页 · 按最近活动排序"))
         if view.get('pages', 1) > 1:
             elements.append(markdown('发送 **上一页** 或 **下一页** 翻页。'))
@@ -177,7 +210,7 @@ def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None,
                     if choices:
                         elements.append({'tag': 'action', 'actions': choices})
         elif kind == 'accepted':
-            elements.append(markdown('消息已进入原会话队列。若桌面正在执行，当前轮结束后继续处理。\n需要审批时，请在对应的桌面应用处理。'))
+            elements.append(markdown('已登记这条续聊请求。入队后可查看执行和送达状态。'))
         elif kind == 'bound':
             elements.append(markdown('直接发消息继续聊。发 **会话** 切换对话，发 **状态** 查看当前会话。'))
         if view.get('detail'):
@@ -187,15 +220,16 @@ def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None,
             elements.append({'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': f'记录时间 {as_of}'}]})
         if kind in ('bound', 'status'):
             elements.append({'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': f"目录：{session.get('cwd') or '未指定'}\n会话：{session.get('id') or '未知'}"}]})
-    if action_value and kind != 'help':
+    if action_value and kind not in ('help', 'request_status'):
         controls = [button('刷新列表', action_value('attach_list', '')),
                     button('刷新状态' if kind == 'status' else '当前会话', action_value('status', ''))]
         if kind == 'sessions':
             page = view.get('page', 0)
+            search = view.get('search') or ''
             if page > 0:
-                controls.append(button('上一页', action_value('attach_list', str(page - 1))))
+                controls.append(button('上一页', action_value('attach_list', {'page': page - 1, 'search': search})))
             if page + 1 < view.get('pages', 1):
-                controls.append(button('下一页', action_value('attach_list', str(page + 1))))
+                controls.append(button('下一页', action_value('attach_list', {'page': page + 1, 'search': search})))
         if kind not in ('sessions', 'pending_input') and session.get('id'):
             label = '切回此会话' if kind in ('result', 'latest_answer') else '继续此会话'
             controls.insert(0, button(label, action_value('attach', session['id']), 'primary'))
@@ -207,6 +241,8 @@ def build_native_card(view, max_chars=3000, action_value=None, *, logo_key=None,
             controls.append(button('最新回答', action_value('latest_answer', '')))
         if kind in ('bound', 'status', 'latest_answer'):
             controls.append(button('待回复', action_value('pending_input', '')))
+        if view.get('request_id'):
+            controls.append(button('消息状态', action_value('request_status', view['request_id'], 'current')))
         controls.append(button('使用帮助', action_value('help', '')))
         elements.extend({'tag': 'action', 'actions': controls[start:start + 5]} for start in range(0, len(controls), 5))
     if view.get('engine') in ('Codex', 'Antigravity'):

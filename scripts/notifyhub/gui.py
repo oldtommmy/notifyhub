@@ -14,6 +14,7 @@ from .channels import channels as channel_names
 from .channels.feishu_app import RECEIVE_ID_TYPES
 from .codex_meta import codex_home, find_db
 from .config import config_path, deep_merge, load_config, save_config
+from .continuation_state import read_health
 from .events import Notification
 from .feishu_discovery import discover as discover_receivers
 from .log import get_logger
@@ -76,6 +77,8 @@ def status_payload(config_file):
                      "cli_found": dsh["dsh_found"], "desktop_app": dsh["desktop_app"]}
     sidecar = installer.target_path("antigravity").parent / "sidecars/notifyhub/sidecar.json"
     gateway = service.status(gateway_install.LABEL)
+    app = load_config(native['config_path'])['channels']['feishu_app'] if native['configured'] else {}
+    health = read_health(app.get('app_id'))
 
     return {
         "ok": True,
@@ -114,12 +117,14 @@ def status_payload(config_file):
             "gateway_configured": gateway_install.gateway_path(config_file).exists(),
             "gateway_running": bool(gateway["pid"]), "service_supported": service._is_macos(),
             "windows_antigravity_only": os.name == "nt",
+            "windows_startup_installed": gateway_install.windows_startup_installed(),
             "gateway_command": (
                 "& " + " ".join("'" + str(part).replace("'", "''") + "'" for part in (
                     sys.executable, launcher_path(), "--config", gateway_install.gateway_path(config_file), "gateway"
                 )) if os.name == "nt" else ""
             ),
             "antigravity_prepared": sidecar.is_file(),
+            "health": health,
         },
         "log_path": config.get("log_path", ""),
         "state_path": config.get("state_path", ""),
@@ -231,6 +236,8 @@ def hook_payload(config_file, target, uninstall=False):
     if target not in installer.TARGETS:
         raise ValueError("未知的 Agent 接入。")
     if uninstall:
+        if target == 'antigravity' and antigravity_install.disable_completion_notification(config_file):
+            return {'ok': True, 'preserved_for_continuation': True}
         result = installer.uninstall_target(target)
         return {"ok": True, "path": str(result["path"]), "removed": result["removed"]}
     events = load_config(config_file).get(target, {}).get("events", ["Stop"])
@@ -349,6 +356,10 @@ class GuiHandler(BaseHTTPRequestHandler):
                     gateway_install.stop_gateway()
                 else:
                     gateway_install.install_gateway(gateway_install.gateway_path(self.server.config_file))
+                self._json({"ok": True})
+            elif parsed.path == "/api/continuation/windows-startup":
+                target = gateway_install.gateway_path(self.server.config_file)
+                gateway_install.configure_windows_startup(target, remove=body.get('remove') is True)
                 self._json({"ok": True})
             elif parsed.path == "/api/continuation/dsh":
                 result = native_install.install_gateway_adapter(self.server.config_file)

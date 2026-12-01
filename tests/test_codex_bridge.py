@@ -79,7 +79,7 @@ class CodexBridgeTests(unittest.TestCase):
             {'type': 'userMessage', 'clientId': 'desktop-id'},
             {'type': 'agentMessage', 'text': 'wrong reply'}]}]
         self.bridge.poll()
-        self.assertFalse(any(row['key'] == 'result' for row in self.outputs))
+        self.assertFalse(any(row.get('key') == 'result' for row in self.outputs))
         phone_turn = {'id': 'phone-turn', 'status': 'interrupted', 'completedAt': None, 'items': [
             {'type': 'userMessage', 'clientId': queued['clientUserMessageId']},
             {'type': 'agentMessage', 'phase': 'commentary', 'text': 'working'},
@@ -87,11 +87,11 @@ class CodexBridgeTests(unittest.TestCase):
         self.rpc.turns.append(phone_turn)
         self.bridge.poll()
         self.assertEqual(self.bridge.data['requests']['phone']['state'], 'queued')
-        self.assertFalse(any(row['key'] == 'result' for row in self.outputs))
+        self.assertFalse(any(row.get('key') == 'result' for row in self.outputs))
         phone_turn.update(status='completed', completedAt=1)
         self.bridge.poll()
         self.bridge.poll()
-        [result] = [row for row in self.outputs if row['key'] == 'result']
+        [result] = [row for row in self.outputs if row.get('key') == 'result']
         self.assertEqual(result['text'], 'correct reply')
         self.assertEqual(result['view']['session']['status'], 'completed')
 

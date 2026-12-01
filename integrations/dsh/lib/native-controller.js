@@ -22,6 +22,7 @@ export class NativeController {
     this.createUserMessage = createUserMessage;
     this.output = output;
     this.pending = new Map();
+    this.questionTimers = new Set();
     this.cache = new Map();
     this.data = { bindings: {}, requests: {} };
     try { this.data = JSON.parse(fs.readFileSync(statePath, 'utf8')); }
@@ -37,6 +38,7 @@ export class NativeController {
         request.turn = turn;
         ownedTurns.add(turnKey(request.session, turn));
         this.save();
+        this.output({ type: 'progress', request_id: request.message_id, phase: 'running', session: this.metadata(agent) });
       }),
       ctx.on('session/event', (session, event) => this.onEvent(session, event)),
     ];
@@ -47,7 +49,11 @@ export class NativeController {
     fs.writeFileSync(temp, JSON.stringify(this.data), { mode: 0o600 });
     fs.renameSync(temp, this.statePath);
   }
-  dispose() { for (const stop of this.disposers) stop?.(); }
+  dispose() {
+    for (const stop of this.disposers) stop?.();
+    for (const timer of this.questionTimers) clearTimeout(timer);
+    this.questionTimers.clear();
+  }
   metadata(agent) {
     const session = agent.session;
     const selection = agent.model?.current?.();
@@ -124,6 +130,45 @@ export class NativeController {
       observed?.[Symbol.dispose]?.();
     }
   }
+  questionView(meta, active) {
+    const questions = active.questions.map(({ question, multiSelect, options = [] }) => ({
+      question, multi_select: multiSelect, options: options.map(({ label, description }) => ({ label, description })),
+    }));
+    if (active.state === 'open') {
+      return { type: 'pending_input', session: { ...meta, status: 'waiting_input' }, questions,
+        detail: '桌面正在等待这组问题。请在原会话回答，或刷新查看是否已经开放飞书回答。' };
+    }
+    if (active.state !== 'continued' || typeof this.ctx.get?.('userQuestions')?.answer !== 'function') return null;
+    const ref = questionRef(meta.id, active.callId);
+    const samples = questions.map(({ options, multi_select }) =>
+      options.length ? (multi_select && options.length > 1 ? '1,2' : '1') : '你的回答');
+    const format = samples.length === 1 ? samples[0] : samples.map((sample, index) => `${index + 1}=${sample}`).join('\n');
+    return { type: 'pending_input', session: { ...meta, status: 'waiting_input' }, question_ref: ref, questions,
+      detail: `可用选项序号或文字回答。例如发送\n回答 ${ref} ${format}` };
+  }
+  async remindQuestion(request, callId) {
+    const agent = this.ctx.agents.get(request.session);
+    if (!agent || this.data.bindings[request.chat] !== request.session) return;
+    const pending = (await this.pendingQuestions(request.session)).find(item =>
+      item.callId === callId && item.questions?.length && item.questions.every(question => !question.intent));
+    if (!pending) return;
+    const view = this.questionView(this.metadata(agent), pending);
+    const key = `dsh-question:${questionRef(request.session, callId)}:${pending.state}`;
+    if (view && !(request.notified || []).includes(key)) {
+      (request.notified ??= []).push(key);
+      this.save();
+      this.reply(request, '原会话有待回复问题。', key, view);
+    }
+  }
+  scheduleQuestion(request, callId) {
+    const timer = setTimeout(() => {
+      this.questionTimers.delete(timer);
+      this.remindQuestion(request, callId).catch(error =>
+        this.ctx.logger?.warn(`native question reminder failed: ${error.message}`));
+    }, 300);
+    this.questionTimers.add(timer);
+    timer.unref?.();
+  }
   async sessionView(input, id) {
     const agent = this.ctx.agents.get(id);
     const session = agent?.session;
@@ -160,31 +205,8 @@ export class NativeController {
       const pending = await this.pendingQuestions(id);
       const ordinary = pending.filter(item => item.questions?.length && item.questions.every(question => !question.intent));
       const active = ordinary.find(item => item.state === (query === 'status' ? 'open' : 'continued')) || ordinary[0];
-      if (active) {
-        const visible = active.questions.map(({ question, multiSelect, options = [] }) => ({
-          question, multi_select: multiSelect, options: options.map(({ label, description }) => ({ label, description })),
-        }));
-        if (active.state === 'open') {
-          meta.status = 'waiting_input';
-          return this.reply(input, '原会话正在等待回复。', 'reply', {
-            type: 'pending_input', session: meta, detail: '桌面正在等待这组问题。可在原会话回答，或稍后刷新查看可在飞书继续回答的问题。',
-            questions: visible,
-          });
-        }
-        const questions = this.ctx.get?.('userQuestions');
-        if (active.state === 'continued' && typeof questions?.answer === 'function') {
-          const ref = questionRef(id, active.callId);
-          const samples = visible.map(({ options, multi_select }) =>
-            options.length ? (multi_select && options.length > 1 ? '1,2' : '1') : '你的回答');
-          const format = samples.length === 1 ? samples[0] : samples.map((sample, index) => `${index + 1}=${sample}`).join('\n');
-          if (meta.status === 'idle') meta.status = 'waiting_input';
-          return this.reply(input, '原会话有待回复的问题。', 'reply', {
-            type: 'pending_input', session: meta, question_ref: ref,
-            detail: `可用选项序号或文字回答。例如发送\n回答 ${ref} ${format}`,
-            questions: visible,
-          });
-        }
-      }
+      const view = active && this.questionView(meta, active);
+      if (view) return this.reply(input, '原会话有待回复的问题。', 'reply', view);
     }
     let detail = '';
     if (query === 'status') {
@@ -243,11 +265,33 @@ export class NativeController {
         : '答复状态待确认，请在桌面查看。', 'answer');
     }
   }
+  async syncResults() {
+    for (const request of [...this.pending.values()]) {
+      if (request.turn === undefined) continue;
+      try {
+        await this.inspectSession(request.session, session => {
+          for (let seq = session.seq - 1; seq >= 0; seq--) {
+            const event = session.eventAt(seq);
+            if (event?.type === 'turn/end' && event.data.turn === request.turn) {
+              this.finishTurn(session, event, request, seq - 1, false);
+              break;
+            }
+          }
+        });
+      } catch (error) {
+        this.ctx.logger?.warn(`native result recovery failed: ${error.message}`);
+      }
+    }
+    for (const request of Object.values(this.data.requests)) {
+      if (request.resultFrame && !request.delivery) this.output(request.resultFrame);
+    }
+  }
   async receive(input) {
+    if (input.type === 'sync_results') return this.syncResults();
     if (input.type === 'delivery') {
       const request = this.data.requests[input.request_id];
       if (request && input.key === 'result') {
-        request.delivery = input.status;
+        if (input.status !== 'stored' || !request.delivery) request.delivery = input.status;
         this.save();
       }
       return;
@@ -255,7 +299,7 @@ export class NativeController {
     if (!input.message_id || !input.chat_id) return;
     if (input.kind === 'task') {
       const prompt = String(input.payload?.[1] || '').trim();
-      if (['会话', '切换会话', '会话列表'].includes(prompt)) input = { ...input, kind: 'attach_list' };
+      if (['会话', '切换会话', '会话列表'].includes(prompt)) input = { ...input, kind: 'attach_list', payload: '' };
       else if (prompt === '状态') input = { ...input, kind: 'status' };
       else if (['下一页', '上一页'].includes(prompt)) input = { ...input, kind: 'attach_list', payload: String(Math.max(0, (this.cache.get(input.chat_id)?.page || 0) + (prompt === '下一页' ? 1 : -1))) };
       else if (/^\d+$/.test(prompt)) {
@@ -281,16 +325,25 @@ export class NativeController {
         this.reply(input, '暂时无法读取历史会话，请稍后刷新。当前绑定保持不变。');
         return;
       }
+      const selection = typeof input.payload === 'object' ? input.payload : null;
+      const search = String(selection?.search || '').trim().slice(0, 100);
+      if (search) all = all.filter(row => [row.title, row.project, row.id].some(value => value?.toLowerCase().includes(search.toLowerCase())));
       const pages = Math.max(1, Math.ceil(all.length / 10));
-      const page = Math.min(pages - 1, Math.max(0, Number.parseInt(input.payload, 10) || 0));
+      const page = Math.min(pages - 1, Math.max(0, Number.parseInt(selection?.page ?? input.payload, 10) || 0));
       const rows = all.slice(page * 10, page * 10 + 10).map(row => ({ ...row, current: row.id === this.data.bindings[input.chat_id] }));
-      this.cache.set(input.chat_id, { ids: rows.map(row => row.id), page, expiresAt: Date.now() + 5 * 60_000 });
-      this.reply(input, rows.map((row, i) => `${i + 1}. ${row.title}`).join('\n') || '暂无主会话。', 'reply', { type: 'sessions', sessions: rows, page, pages, total: all.length });
+      this.cache.set(input.chat_id, { ids: rows.map(row => row.id), page, search, expiresAt: Date.now() + 5 * 60_000 });
+      this.reply(input, rows.map((row, i) => `${i + 1}. ${row.title}`).join('\n') || '暂无主会话。', 'reply', { type: 'sessions', sessions: rows, page, pages, search, total: all.length });
       return;
     }
     if (input.kind === 'attach') {
       const argument = String(input.payload || '').trim().replace(/^[<`]+|[>`]+$/g, '');
-      const id = /^\d+$/.test(argument) ? this.cache.get(input.chat_id)?.ids[Number(argument) - 1] : argument;
+      const numeric = /^\d+$/.test(argument);
+      const selection = this.cache.get(input.chat_id);
+      if (numeric && (!selection || Date.now() >= selection.expiresAt)) {
+        this.cache.delete(input.chat_id);
+        return this.reply(input, '会话列表已过期，请发「会话」获取新列表。');
+      }
+      const id = numeric ? selection.ids[Number(argument) - 1] : argument;
       let agent;
       try { agent = await this.resolveAgent(id); }
       catch (error) {
@@ -317,6 +370,16 @@ export class NativeController {
       }
       return;
     }
+    if (input.kind === 'release_wait') {
+      const request = [...this.pending.values()].find(item => item.session === sessionId
+        && (item.state === 'unknown' || (item.turn === undefined && Date.now() - item.created_at > 60_000)));
+      if (!request) return this.reply(input, '当前没有提交结果不明确的 DeepSeek Harness 消息。');
+      request.state = 'abandoned';
+      this.pending.delete(request.inputId);
+      this.save();
+      this.output({ type: 'progress', request_id: request.message_id, phase: 'abandoned' });
+      return this.reply(input, '已结束等待并保留原记录。请在桌面核对原任务的执行情况。');
+    }
     if (!['task', 'reply_text'].includes(input.kind)) {
       this.reply(input, '发「会话」选择对话，回复序号切换，然后直接发消息继续聊。发「状态」查看当前会话。');
       return;
@@ -332,10 +395,12 @@ export class NativeController {
     }
     if (!agent) { this.reply(input, '还没有可用的当前会话。请先在桌面打开对话，再发「会话」选择；选择后请重新发送本条消息。'); return; }
     if ([...this.pending.values()].some(r => r.session === sessionId)) {
-      this.reply(input, '该会话还有一条手机消息未完成，请等结果返回。'); return;
+      this.reply(input, '该会话还有一条手机消息未完成。发「消息状态」查看进度。', 'blocked'); return;
     }
     const message = this.createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } });
-    const request = { message_id: input.message_id, session: sessionId, inputId: message.id, state: 'submitted', created_at: Date.now(), metadata: this.metadata(agent) };
+    const request = { message_id: input.message_id, session: sessionId, inputId: message.id, state: 'submitted',
+      created_at: Date.now(), metadata: this.metadata(agent),
+      chat: input.chat_type === 'p2p' ? input.chat_id : null };
     this.data.requests[input.message_id] = request;
     // Save the identity BEFORE handing input to dsh. A crash here is reported as
     // uncertain, never silently replayed (there is no cross-store transaction).
@@ -344,7 +409,7 @@ export class NativeController {
     try {
       agent.followup(message);
       await this.ctx.sessions.flush(agent.session);
-      this.reply(input, agent.status === 'running' ? '已交给原会话，正在执行或等待当前轮结束。需要审批时请在 dsh 处理。' : '已交给原会话。', 'accepted', { type: 'accepted', session: request.metadata });
+      this.reply(input, agent.status === 'running' ? '已交给原会话，正在执行或等待当前轮结束。需要审批时请在 dsh 处理。' : '已交给原会话。', 'accepted', { type: 'accepted', session: request.metadata, request_id: request.message_id });
     } catch (error) {
       if (request.state !== 'finished') request.state = 'unknown';
       this.save();
@@ -353,13 +418,25 @@ export class NativeController {
     }
   }
   onEvent(session, event) {
-    if (event.type !== 'turn/end') return;
-    const request = [...this.pending.values()].find(r => r.session === session.id && r.turn === event.data?.turn);
+    if (event.type !== 'turn/end' && (event.type !== 'tool/call' || event.data?.name !== 'ask_user_question')) return;
+    const request = [...this.pending.values()].find(r => r.session === session.id && r.turn !== undefined && r.turn === event.data?.turn);
     if (!request) return;
+    if (event.type === 'tool/call') {
+      if (request.chat && event.data.callId) {
+        (request.questionCalls ??= []).push(event.data.callId);
+        this.save();
+        this.scheduleQuestion(request, event.data.callId);
+      }
+      return;
+    }
+    this.finishTurn(session, event, request, session.seq - 1);
+    for (const callId of request.questionCalls || []) this.scheduleQuestion(request, callId);
+  }
+  finishTurn(session, event, request, endSeq, send = true) {
     // Read only this turn, never fall back to an earlier assistant answer.
     let text = '';
     let foundStart = false;
-    for (let seq = session.seq - 1; seq >= 0; seq--) {
+    for (let seq = endSeq; seq >= 0; seq--) {
       const item = session.eventAt(seq);
       if (item?.type === 'turn/start' && item.data.turn === request.turn) { foundStart = true; break; }
       if (!text && item?.type === 'assistant/message') text = textOf(item);
@@ -373,9 +450,18 @@ export class NativeController {
     const reason = event.data.reason || {};
     request.state = 'finished';
     request.result = text || reason.error?.message || `本轮结束：${reason.kind || 'unknown'}（没有文本回答）`;
+    const view = {
+      type: 'result', session: { ...(request.metadata || this.metadata({ session, status: 'idle' })),
+        status: { completed: 'completed', aborted: 'interrupted' }[reason.kind] || 'failed' },
+      text: request.result, ok: reason.kind === 'completed',
+      duration: Math.max(0, Math.round((Date.now() - request.created_at) / 1000)), turn: request.turn,
+    };
+    const textResult = `${view.ok ? '完成' : '运行结束：' + (reason.kind || 'unknown')}\n${request.result}`;
+    request.resultFrame = { type: 'reply', message_id: request.message_id, request_id: request.message_id,
+      key: 'result', text: textResult, view };
     this.pending.delete(request.inputId);
     this.save();
-    this.reply(request, `${reason.kind === 'completed' ? '完成' : '运行结束：' + (reason.kind || 'unknown')}\n${request.result}`, 'result', { type: 'result', session: { ...(request.metadata || this.metadata({ session, status: 'idle' })), status: reason.kind === 'completed' ? 'completed' : 'failed' }, text: request.result, ok: reason.kind === 'completed', duration: Math.max(0, Math.round((Date.now() - request.created_at) / 1000)), turn: request.turn });
+    if (send) this.output(request.resultFrame);
     while (ownedTurns.size > 5000) ownedTurns.delete(ownedTurns.values().next().value);
   }
 }

@@ -80,6 +80,7 @@ class FeishuQuestions:
     def __init__(self, path, config):
         self.path, self.config = path, config
         self.send = None
+        self.progress = None
         self.lock = threading.Lock()
         self.turns = {}
         self.pending = {}
@@ -111,6 +112,18 @@ class FeishuQuestions:
                         del self.pending[turn.chat]
                         pending.result = {'status': status}
                         pending.ready.set()
+
+    def is_waiting(self, identity):
+        with self.lock:
+            return any(question.turn.message_id == identity and question.deadline > time.monotonic()
+                       for question in self.pending.values())
+
+    def pending_for(self, chat, sender):
+        with self.lock:
+            pending = self.pending.get(chat)
+            if pending and pending.turn.sender == sender and pending.deadline > time.monotonic():
+                return pending
+        return None
 
     def respond(self, chat, sender, *, choice=None):
         """Read or settle the exact waiting question for this sender and chat."""
@@ -152,6 +165,8 @@ class FeishuQuestions:
             if not self.send({'type': 'reply', 'message_id': turn.message_id, 'key': f'question:{secrets.token_hex(8)}',
                               'text': pending.text()}):
                 return {'status': 'unavailable'}
+            if self.progress:
+                self.progress(turn.message_id, 'waiting_input')
             while time.monotonic() < pending.deadline and not disconnected():
                 if pending.ready.wait(0.5):
                     break
@@ -160,6 +175,8 @@ class FeishuQuestions:
             with self.lock:
                 if self.pending.get(turn.chat) is pending:
                     del self.pending[turn.chat]
+            if self.progress:
+                self.progress(turn.message_id, 'running')
 
     def open(self):
         relay = self

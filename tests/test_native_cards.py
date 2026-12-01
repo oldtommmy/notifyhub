@@ -27,7 +27,7 @@ class NativeCardTests(unittest.TestCase):
         self.assertEqual([item['value']['engine'] for item in actions[0]], ['codex', 'dsh', 'antigravity'])
         self.assertEqual(actions[1][0]['value'], {'kind': 'status', 'engine': 'current'})
         fields = next(element['fields'] for element in card['elements'] if 'fields' in element)
-        self.assertEqual(len(fields), 7)
+        self.assertEqual(len(fields), 10)
         self.assertTrue(all(field['is_short'] for field in fields))
         text = json.dumps(card, ensure_ascii=False)
         self.assertNotIn('`', text)

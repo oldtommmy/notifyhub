@@ -179,7 +179,7 @@ class BridgeService:
 
     # -------------------------------------------------------------- inbound
 
-    def _on_message(self, kind, payload, message_id, chat_id, sender_id, chat_type):
+    def _on_message(self, kind, payload, message_id, chat_id, sender_id, chat_type, parent_id=None):
         """Runs on the websocket loop: enqueue only, never block."""
         settings = _bridge_settings(self.config)
         replies = settings.get("reply") or {}

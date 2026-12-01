@@ -300,17 +300,43 @@ function renderGateway() {
   $("gatewayStart").textContent = mode.gateway_running ? "重载网关" : "启动网关";
   $("gatewayStop").hidden = !mode.gateway_running;
   $("gatewayStop").disabled = state.gatewayBusy;
+  $("windowsStartup").hidden = !mode.windows_antigravity_only || (!mode.enabled && !mode.windows_startup_installed);
+  $("windowsStartup").disabled = state.bridgeDirty;
+  $("windowsStartup").textContent = mode.windows_startup_installed ? "取消登录时启动" : "设为登录时启动";
   $("dshAdapter").hidden = mode.windows_antigravity_only || !mode.gateway_configured || !mode.selected_engines.includes("dsh");
   $("agyAdapter").hidden = !mode.gateway_configured || !mode.selected_engines.includes("antigravity");
   $("dshAdapter").disabled = state.bridgeDirty;
   $("agyAdapter").disabled = state.bridgeDirty;
   $("agyAdapter").textContent = mode.antigravity_prepared ? "更新 Antigravity 适配器" : "配置 Antigravity 适配器";
   $("gatewayOptions").hidden = $("syncBot").hidden && $("dshAdapter").hidden && $("agyAdapter").hidden;
+  const health = mode.health || {};
+  const fresh = (timestamp, seconds) => Boolean(timestamp) && Date.now() / 1000 - timestamp < seconds;
+  const alive = fresh(health.gateway, 25);
+  const lastSeen = timestamp => timestamp ? new Date(timestamp * 1000).toLocaleString() : "暂无记录";
+  const checks = [
+    ["飞书长连接", alive && fresh(health.feishu, 300) ? "近期收到数据" : alive ? "等待飞书数据" : "网关未报告状态"],
+    ["最近卡片回调", mode.card_actions ? lastSeen(health.callback) : "按钮已关闭"],
+  ];
+  if (mode.selected_engines.includes("codex")) checks.push(["Codex 本机连接",
+    !alive || !health.codex_checked ? "发「Codex会话」验证" : health.codex_ok ? "最近查询成功" : "最近查询失败"]);
+  if (mode.selected_engines.includes("dsh")) checks.push(["DeepSeek Harness 适配器",
+    alive && health.dsh_connected ? "已连接" : "未连接"]);
+  if (mode.selected_engines.includes("antigravity")) checks.push(["Antigravity Sidecar",
+    alive && fresh(health.antigravity, 20) ? "心跳正常" : mode.antigravity_prepared ? "未收到心跳" : "尚未配置"]);
+  if (mode.selected_engines.some(engine => engine !== "dsh")) checks.push(["文字问答入口",
+    alive && health.questions ? "网关已启动 · 桌面请测试 /ask" : "等待网关启动"]);
+  if (health.last_result) {
+    const delivery = { delivered: "已送达", pending: "待发送", attempting: "正在发送",
+      unknown: "送达待确认", not_sent: "未发送" }[health.last_result.delivery];
+    checks.push(["最近续聊结果", `${delivery || "状态待确认"} · ${lastSeen(health.last_result.updated)}`]);
+  }
+  $("continuationHealth").replaceChildren(...checks.map(([name, value]) => row(name, value)));
   const label = mode.legacy ? (mode.enabled ? "由 dsh 托管" : "dsh 托管 · 未启用") :
-    mode.gateway_running ? "网关运行中" : mode.configured ? "网关已配置" : "独立网关";
-  badge($("bridgeStatus"), label, mode.gateway_running ? "on" : "");
+    alive || mode.gateway_running ? "网关运行中" : mode.configured ? "网关已配置" : "独立网关";
+  badge($("bridgeStatus"), label, alive ? "on" : "");
   const launchHint = mode.service_supported ? "保存后启动或重载网关，使白名单与按钮设置生效。"
-    : mode.windows_antigravity_only ? "Windows Antigravity：在 PowerShell 运行下方命令，并保持窗口打开。"
+    : mode.windows_antigravity_only ? (mode.windows_startup_installed ? "已设置下次登录时自动启动。"
+      : "可配置登录时自动启动，也可在 PowerShell 运行下方命令。")
     : "使用终端中的 gateway 命令启动独立网关。";
   $("gatewayNote").textContent = state.gatewayNote || launchHint;
   $("gatewayCommand").hidden = !mode.gateway_command || !mode.enabled || mode.legacy;
@@ -524,9 +550,20 @@ function bind() {
   action("uninstallAgent", async () => {
     const target = state.agent;
     if (!window.confirm("卸载此 Agent 的 NotifyHub 接入？")) return;
-    await api("hooks/uninstall", "POST", { target });
-    toast("接入已卸载。");
+    const result = await api("hooks/uninstall", "POST", { target });
+    if (result.preserved_for_continuation) {
+      state.config.antigravity.enabled = false;
+      state.drafts.delete("antigravity.enabled");
+    }
+    toast(result.preserved_for_continuation ? "已关闭完成通知。续聊适配器仍可使用。" : "接入已卸载。");
     await loadStatus();
+  });
+  action("windowsStartup", async () => {
+    const remove = state.status.continuation.windows_startup_installed;
+    await api("continuation/windows-startup", "POST", { remove });
+    state.gatewayNote = remove ? "已取消登录时启动。" : "下次登录 Windows 时会自动启动网关。";
+    await loadStatus();
+    toast(state.gatewayNote);
   });
   for (const [id, stop] of [["gatewayStart", false], ["gatewayStop", true]]) {
     action(id, async () => {
@@ -551,6 +588,7 @@ function bind() {
   }
   action("quotaRefresh", () => loadQuota(true));
   action("statusRefresh", loadStatus);
+  action("continuationRefresh", loadStatus);
   action("checkUpdate", () => loadUpdate(true));
   action("applyUpdate", async () => {
     if (state.drafts.size || state.bridgeDirty) {

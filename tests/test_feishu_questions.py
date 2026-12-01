@@ -123,7 +123,10 @@ class FeishuQuestionsTests(unittest.TestCase):
         with self.client(request) as client:
             self.transport.outbound.get(timeout=2)
             with patch.object(self.transport.antigravity, 'enqueue'):
-                self.send_inbound('Antigravity会话', 'switch')
+                self.send_inbound('Antigravity会话', 'browse')
+            self.assertIsNotNone(self.relay.respond('chat', 'owner'))
+            self.transport.enqueue({'type': 'reply', 'message_id': 'browse', 'key': 'reply',
+                                    'view': {'type': 'bound', 'engine': 'Antigravity'}})
             self.assertEqual(json.loads(client.makefile().readline())['status'], 'session_changed')
 
     def test_lost_delivery_releases_session_for_text_fallback(self):

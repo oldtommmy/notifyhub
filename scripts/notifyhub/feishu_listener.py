@@ -100,6 +100,7 @@ class SeenMessages:
 class FeishuListener:
     def __init__(self, config, on_message, logger=None, reply=None, card_action=None):
         self.last_frame_at = time.monotonic()
+        self.last_frame_wall = 0
         self.card_action = card_action
         self.config = config
         self.on_message = on_message
@@ -168,6 +169,7 @@ class FeishuListener:
             message_id=message_id,
             chat_id=chat_id,
             sender_id=sender_id,
+            parent_id=getattr(message, "parent_id", None) or getattr(message, "root_id", None),
             chat_type=chat_type,
         )
 
@@ -210,6 +212,7 @@ class FeishuListener:
         class MonitoredClient(lark.ws.Client):
             async def _handle_message(self, message):
                 listener.last_frame_at = time.monotonic()
+                listener.last_frame_wall = time.time()
                 return await super()._handle_message(message)
 
         return MonitoredClient(
