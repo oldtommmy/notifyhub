@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.6
+
 - Add a personal Feishu session workspace for favorites and recent chats across
   Codex, DeepSeek Harness and Antigravity.
 
