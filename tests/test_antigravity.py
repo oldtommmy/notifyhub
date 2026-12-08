@@ -31,6 +31,40 @@ class AntigravityTests(unittest.TestCase):
             with antigravity_bridge.ledger() as data:
                 self.assertEqual(data['requests']['phone']['state'], 'submitted')
 
+    def test_resolve_agentapi_unwraps_windows_bat_wrapper(self):
+        with TemporaryDirectory() as temp:
+            ls = Path(temp) / 'language_server.exe'
+            ls.write_bytes(b'MZ')
+            bat = Path(temp) / 'agentapi.bat'
+            bat.write_text(f'@echo off\n"{ls}" agentapi %*\n', encoding='utf-8')
+            with patch.object(antigravity_bridge, 'WINDOWS', True), \
+                    patch.dict(antigravity_bridge.os.environ, {'NOTIFYHUB_AGENTAPI_BIN': ''}), \
+                    patch.object(antigravity_bridge.shutil, 'which', side_effect=lambda name: str(bat) if name == 'agentapi' else None):
+                self.assertEqual(antigravity_bridge.resolve_agentapi_command(), [str(ls), 'agentapi'])
+
+    def test_managed_sidecar_accepts_command_list(self):
+        from notifyhub import config
+
+        with TemporaryDirectory() as temp, \
+                patch.object(antigravity_bridge, 'ledger_path', return_value=Path(temp) / 'state.json'), \
+                patch.object(antigravity_bridge, '_transcript_path', return_value=Path(temp) / 'transcript.jsonl'), \
+                patch.object(config, 'load_config', return_value={'bridge': {'enabled': True, 'antigravity_enabled': True}}), \
+                patch.object(antigravity_bridge.time, 'sleep'), \
+                patch.object(antigravity_bridge.subprocess, 'run', return_value=SimpleNamespace(
+                    stdout='{"response":"ok"}', returncode=0,
+                )) as run:
+            with antigravity_bridge.ledger() as data:
+                data['requests']['phone'] = {'id': 'phone', 'session': 'original', 'state': 'queued', 'prompt': 'line1\nline2'}
+            parent_events = iter([True, False])
+            self.assertEqual(
+                antigravity_bridge._serve_sidecar('gateway.json', ['language_server.exe', 'agentapi'], lambda: next(parent_events)),
+                0,
+            )
+            self.assertEqual(
+                run.call_args.args[0],
+                ['language_server.exe', 'agentapi', 'send-message', '--title=飞书消息', 'original', 'line1\nline2'],
+            )
+
     def test_continuation_tracks_stop_with_completion_notifications_disabled(self):
         args = SimpleNamespace(source="antigravity", config=None, verbose=False, dry_run=False)
         config = {"antigravity": {"enabled": False, "track_sessions": True}}
@@ -194,3 +228,54 @@ class AntigravityTests(unittest.TestCase):
             self.assertTrue(installer.has_target_hooks("antigravity", home=temp))
             installer.uninstall_target("antigravity", home=temp)
             self.assertEqual(json.loads(path.read_text()), {"other": {"Stop": []}})
+
+    def test_attach_list_merges_historical_main_sessions_from_summaries_db(self):
+        import sqlite3
+        from contextlib import closing
+
+        with TemporaryDirectory() as temp, patch.object(Path, "home", return_value=Path(temp)):
+            db_path = Path(temp) / ".gemini/antigravity/conversation_summaries.db"
+            db_path.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(db_path)) as db:
+                with db:
+                    db.execute(
+                        "CREATE TABLE conversation_summaries ("
+                        "conversation_id TEXT, title TEXT, last_modified_time TEXT, "
+                        "workspace_uris TEXT, status TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)"
+                    )
+                    db.executemany(
+                        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            (
+                                "main-older",
+                                "历史主会话",
+                                "2026-11-30 09:51:05.0245644+00:00",
+                                '["file:///d%3A/%E7%A7%91%E7%A0%94"]',
+                                "CASCADE_RUN_STATUS_IDLE",
+                                "",
+                                0,
+                            ),
+                            (
+                                "subagent-child",
+                                "子任务不应出现",
+                                "2026-12-07 18:00:00.000000+00:00",
+                                "",
+                                "CASCADE_RUN_STATUS_IDLE",
+                                "main-older",
+                                1,
+                            ),
+                        ],
+                    )
+            responses = []
+            bridge = antigravity_bridge.AntigravityBridge({"bridge": {"antigravity_enabled": True}}, responses.append)
+            bridge.handle({"chat_id": "chat", "chat_type": "p2p", "kind": "attach_list", "payload": "", "message_id": "m1"})
+            sessions = responses[-1]["view"]["sessions"]
+            self.assertEqual([s["id"] for s in sessions], ["main-older"])
+            self.assertEqual(sessions[0]["title"], "历史主会话")
+            self.assertEqual(sessions[0]["project"], "科研")
+            self.assertEqual(sessions[0]["cwd"], "d:/科研")
+
+            # Can bind directly to the historical session without a prior Stop hook.
+            bridge.handle({"chat_id": "chat", "chat_type": "p2p", "kind": "attach", "payload": "1", "message_id": "m2"})
+            self.assertEqual(responses[-1]["view"]["type"], "bound")
+            self.assertEqual(responses[-1]["view"]["session"]["id"], "main-older")

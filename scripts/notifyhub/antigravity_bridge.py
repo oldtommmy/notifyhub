@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 import hashlib
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from .state import state_lock
 from .adapters.antigravity import session_metadata, session_summaries
 from .transcripts import _read_events
 
+WINDOWS = os.name == "nt"
 SUBMISSION_TIMEOUT = 12
 SUBMISSION_STATES = ('submitting', 'submitted', 'unknown')
 LEGACY_ANSWER_LIMIT = 12000
@@ -58,7 +60,8 @@ def _injected_text(text):
 
 def _timestamp(value):
     try:
-        return datetime.fromisoformat(str(value or '').replace('Z', '+00:00')).timestamp()
+        iso = re.sub(r'\.(\d+)', lambda match: '.' + (match[1] + '000000')[:6], str(value or ''))
+        return datetime.fromisoformat(iso.replace('Z', '+00:00')).timestamp()
     except ValueError:
         return 0
 
@@ -115,10 +118,16 @@ def _stored_session(summary):
         uris = json.loads(workspaces or '[]')
     except (TypeError, ValueError):
         uris = []
-    cwd = unquote(urlparse(uris[0]).path) if isinstance(uris, list) and uris and isinstance(uris[0], str) else ''
+    cwd = ''
+    if isinstance(uris, list) and uris and isinstance(uris[0], str):
+        parsed = urlparse(uris[0])
+        cwd = unquote(parsed.path) if parsed.scheme == 'file' else uris[0]
+        if parsed.scheme == 'file' and parsed.netloc:
+            cwd = '//' + parsed.netloc + cwd
+        cwd = re.sub(r'^/([A-Za-z]:/)', r'\1', cwd)
     session = summary['conversation_id']
     return {'id': session, 'title': summary.get('title') or f'Antigravity 会话 {session[:8]}',
-            'project': Path(cwd.rstrip('/')).name, 'cwd': cwd,
+            'project': Path(cwd.replace(chr(92), '/').rstrip('/')).name, 'cwd': cwd,
             'updated': _timestamp(summary.get('last_modified_time')), 'status': 'historical'}
 
 
@@ -234,17 +243,82 @@ def _sidecar_parent():
             api.CloseHandle(handle)
 
 
+def _agentapi_from_bat(bat_path):
+    """Unwrap Antigravity's agentapi.bat so prompts bypass cmd.exe escaping."""
+    try:
+        text = Path(bat_path).read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith('@echo') or line.lower().startswith('rem '):
+            continue
+        if 'language_server.exe' in line.lower() and 'agentapi' in line.lower():
+            start = line.find('"')
+            end = line.find('"', start + 1) if start != -1 else -1
+            exe = line[start + 1:end] if end > start else line.split()[0]
+            prefix = '%~dp0'
+            if exe.lower().startswith(prefix):
+                candidate = Path(bat_path).parent / exe[len(prefix):].lstrip('/\\')
+            else:
+                candidate = Path(os.path.expandvars(exe))
+                if not candidate.is_absolute():
+                    candidate = Path(bat_path).parent / candidate
+            if candidate.is_file() and candidate.name.lower() == 'language_server.exe':
+                return [str(candidate), 'agentapi']
+    return None
+
+
+def resolve_agentapi_command():
+    if not WINDOWS:
+        return ['agentapi']
+    override = os.environ.get('NOTIFYHUB_AGENTAPI_BIN')
+    if override:
+        candidate = Path(os.path.expandvars(override)).expanduser()
+        if candidate.is_file():
+            return _agentapi_from_bat(candidate) if candidate.suffix.lower() in ('.bat', '.cmd') else [str(candidate)]
+        found = shutil.which(override)
+        if found:
+            return _agentapi_from_bat(found) if Path(found).suffix.lower() in ('.bat', '.cmd') else [found]
+    exe = shutil.which('agentapi.exe')
+    if exe:
+        return [exe]
+    found = shutil.which('agentapi')
+    if found:
+        if not found.lower().endswith(('.bat', '.cmd')):
+            return [found]
+        command = _agentapi_from_bat(found)
+        if command:
+            return command
+    default_bat = Path.home() / '.gemini' / 'antigravity' / 'bin' / 'agentapi.bat'
+    if default_bat.is_file():
+        command = _agentapi_from_bat(default_bat)
+        if command:
+            return command
+    local_app_data = os.environ.get('LOCALAPPDATA')
+    if local_app_data:
+        ls = Path(local_app_data) / 'Programs' / 'antigravity' / 'resources' / 'bin' / 'language_server.exe'
+        if ls.is_file():
+            return [str(ls), 'agentapi']
+    return None
+
+
 def run_sidecar(config_file):
-    agentapi = shutil.which('agentapi.exe') if os.name == 'nt' else 'agentapi'
+    agentapi = resolve_agentapi_command()
     if not agentapi:
-        print('Antigravity 托管 Sidecar 未找到 agentapi.exe。', file=sys.stderr)
+        print('Antigravity 托管 Sidecar 未找到 agentapi。', file=sys.stderr)
         return 1
+    if WINDOWS:
+        from .gateway_install import ensure_gateway_running
+        ensure_gateway_running(config_file)
     with _sidecar_parent() as parent_running:
         return _serve_sidecar(config_file, agentapi, parent_running)
 
 
 def _serve_sidecar(config_file, agentapi, parent_running):
     from .config import load_config
+
+    command = [str(agentapi)] if isinstance(agentapi, (str, os.PathLike)) else list(agentapi)
     while parent_running():
         # The app owns this process and its injected connection credentials.
         # An orphan from an old app instance must never claim new requests.
@@ -264,8 +338,8 @@ def _serve_sidecar(config_file, agentapi, parent_running):
                 queued["baseline_step"] = max((row.get("step_index", -1) for row in rows if isinstance(row, dict)), default=-1)
         if queued:
             try:
-                result = subprocess.run([agentapi, "send-message", "--title=飞书消息", queued["session"], prompt],
-                                        encoding='utf-8', capture_output=True, timeout=SUBMISSION_TIMEOUT)
+                result = subprocess.run([*command, "send-message", "--title=飞书消息", queued["session"], prompt],
+                                        encoding='utf-8', errors='replace', capture_output=True, timeout=SUBMISSION_TIMEOUT)
                 values = json.loads(result.stdout)
                 if not isinstance(values, dict):
                     raise ValueError('invalid agentapi response')

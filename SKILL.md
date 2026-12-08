@@ -48,7 +48,7 @@ Private completion cards from a Feishu app can show **显示完整回答** when 
 3. Continuation buttons are on by default. Add **卡片回传交互** `card.action.trigger` in **回调配置**, also using the long connection. Check **在续聊卡片中显示操作按钮** in the GUI. If you change the switch, save and reload the gateway or restart the dsh host. Verify with a **new** Feishu **帮助** or **会话** card. [Callback setup and screenshots](references/feishu-setup.md#card-callbacks)
 4. Bind a session and send one small test prompt to the original desktop chat. Confirm the expected one result in Feishu and the corresponding turn in the desktop. Existing permissions, approvals, model and workspace are owned by the original chat.
 
-On Windows, select Antigravity, configure its desktop adapter and run the PowerShell command shown in the GUI on the same Windows machine. For unattended gateway startup after signing in, use **设为登录时启动**. Keep Antigravity open. Use the virtual environment's `Scripts/python.exe` path when configuring the optional MCP tool. [Windows setup](README.md#windows-上续聊-antigravity)
+On Windows, enable any of Codex, DeepSeek Harness, and Antigravity in **飞书续聊**, then click **启动网关** for background operation. Configure and reopen the DeepSeek Harness or Antigravity desktop adapter if applicable. Use **设为登录时启动** for optional startup after signing in. Keep the target desktop app open, and use the virtual environment's `Scripts/python.exe` for the optional MCP tool. [Windows setup](README.md#windows-上续聊)
 
 Buttons work on continuation menu, session and result cards. The user can always select a recently listed session by sending its row number or `/attach 2`. Requests with uncertain submission or delivery outcomes require checking the existing ledger and original chat before acting.
 

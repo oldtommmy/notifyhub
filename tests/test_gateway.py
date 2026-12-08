@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from notifyhub.gateway import DshConnection
-from notifyhub import gateway
+from notifyhub import gateway, gateway_install
 
 
 class GatewayTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class GatewayTests(unittest.TestCase):
             with gateway._acquire_instance_lock(settings):
                 pass
 
-    def test_windows_starts_antigravity_without_unix_dsh_adapter(self):
+    def test_windows_gateway_runs_all_selected_engines_with_loopback_dsh(self):
         transport = MagicMock()
         settings = {'enabled': True, 'allow_open_ids': ['owner'], 'antigravity_enabled': True,
                     'dsh_enabled': True, 'codex_enabled': True}
@@ -38,11 +38,64 @@ class GatewayTests(unittest.TestCase):
                 patch('notifyhub.native_transport.NativeTransport', return_value=transport):
             transport.listener._thread.is_alive.return_value = False
             self.assertEqual(gateway.run_gateway('unused'), 1)
-            thread.assert_not_called()
+            thread.assert_called_once()
+            self.assertEqual(thread.call_args.kwargs['args'], (Path(temp) / 'gateway-dsh.json',))
             questions.return_value.open.assert_called_once()
             transport.listener.start.assert_called_once()
-            self.assertFalse(settings['codex_enabled'])
-            self.assertFalse(settings['dsh_enabled'])
+            self.assertTrue(settings['codex_enabled'])
+            self.assertTrue(settings['dsh_enabled'])
+            self.assertTrue(settings['antigravity_enabled'])
+
+    def test_loopback_dsh_connection_authenticates_and_relays_frames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            endpoint = Path(temp) / 'gateway-dsh.json'
+            connection = DshConnection()
+            replies = []
+            connection.transport = SimpleNamespace(receive_dsh=replies.append)
+            server_thread = threading.Thread(target=connection.serve, args=(endpoint,), daemon=True)
+            server_thread.start()
+            try:
+                deadline = time.monotonic() + 2
+                while not endpoint.exists():
+                    if time.monotonic() >= deadline:
+                        self.fail('gateway endpoint file not created')
+                    time.sleep(.01)
+                info = json.loads(endpoint.read_text(encoding='utf-8'))
+                # Reject an unauthenticated local connection without capturing self.client.
+                with socket.create_connection(('127.0.0.1', info['port']), timeout=2) as rogue:
+                    self.assertEqual(len(gateway._readline_unbuffered(rogue).strip()), 32)
+                    rogue.sendall(b'0' * 32 + b' invalid\n')
+                    self.assertEqual(rogue.recv(64), b'')
+                self.assertIsNone(connection.client)
+
+                # Reject a client holding a mismatched key.
+                bad_endpoint = Path(temp) / 'bad-dsh.json'
+                bad_endpoint.write_text(json.dumps({'port': info['port'], 'key': 'wrong-key'}), encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    gateway._connect_dsh_endpoint(bad_endpoint)
+
+                # Valid mutual HMAC handshake relays UTF-8 frames both directions.
+                with gateway._connect_dsh_endpoint(endpoint) as client:
+                    for _ in range(100):
+                        if connection.client is not None:
+                            break
+                        time.sleep(.01)
+                    self.assertIsNotNone(connection.client)
+                    frame = {'type': 'message', 'message_id': 'same-request', 'text': '中文续聊'}
+                    connection.emit(frame)
+                    client.settimeout(2)
+                    self.assertEqual(json.loads(client.recv(4096).decode('utf-8')), frame)
+                    client.sendall((json.dumps({'type': 'reply', 'message_id': 'same-request', 'text': '收到'}, ensure_ascii=False) + '\n').encode('utf-8'))
+                    for _ in range(100):
+                        if replies:
+                            break
+                        time.sleep(.01)
+                    self.assertEqual(replies[0]['message_id'], 'same-request')
+                    self.assertEqual(replies[0]['text'], '收到')
+            finally:
+                connection.close()
+                server_thread.join(timeout=2)
+                self.assertFalse(endpoint.exists())
 
     @unittest.skipIf(os.name == 'nt', 'Gateway service runs on Unix')
     def test_stale_feishu_connection_exits_for_service_restart(self):
@@ -103,3 +156,65 @@ class GatewayTests(unittest.TestCase):
                         break
                     time.sleep(.01)
                 self.assertEqual(replies[0]['message_id'], 'same-request')
+
+    def test_ensure_gateway_running_spawns_once_when_not_running_on_windows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = Path(temp) / 'gateway.json'
+            cfg.write_text(json.dumps({
+                'channels': {'feishu_app': {'app_id': 'cli_x', 'app_secret': 'sec'}},
+                'bridge': {'enabled': True, 'allow_open_ids': ['ou_owner']},
+            }), encoding='utf-8')
+            with patch.object(gateway_install, 'WINDOWS', True), \
+                    patch.object(gateway_install, '_state_dir', return_value=Path(temp) / 'state'), \
+                    patch.object(gateway_install.importlib.util, 'find_spec', return_value=object()), \
+                    patch.object(gateway_install, 'gateway_status', return_value={'loaded': False, 'pid': None}), \
+                    patch.object(gateway_install, '_bridge_lock_held', return_value=False), \
+                    patch.object(gateway_install, '_spawn_windows_daemon') as spawn:
+                self.assertTrue(gateway_install.ensure_gateway_running(cfg))
+                spawn.assert_called_once_with(cfg.resolve())
+
+            with patch.object(gateway_install, 'WINDOWS', True), \
+                    patch.object(gateway_install, '_state_dir', return_value=Path(temp) / 'state'), \
+                    patch.object(gateway_install.importlib.util, 'find_spec', return_value=object()), \
+                    patch.object(gateway_install, 'gateway_status', return_value={'loaded': True, 'pid': '123'}), \
+                    patch.object(gateway_install, '_spawn_windows_daemon') as spawn:
+                self.assertFalse(gateway_install.ensure_gateway_running(cfg))
+                spawn.assert_not_called()
+
+    def test_stopping_a_stale_supervisor_does_not_act_on_its_pid_file(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(gateway_install, '_state_dir', return_value=Path(temp)), \
+                patch.object(gateway_install, 'WINDOWS', True), \
+                patch.object(gateway_install, '_lock_is_held', return_value=False), \
+                patch.object(gateway_install, '_read_supervisor_state') as read_state:
+            gateway_install.stop_gateway()
+            read_state.assert_not_called()
+            self.assertFalse((Path(temp) / 'gateway-supervisor.stop').exists())
+
+    def test_windows_background_gateway_daemon_starts_and_stops_cleanly(self):
+        if os.name != 'nt':
+            self.skipTest('Windows background supervisor test')
+        with tempfile.TemporaryDirectory() as temp:
+            state_dir = Path(temp) / 'state'
+            cfg = Path(temp) / 'gateway.json'
+            cfg.write_text(json.dumps({
+                'channels': {'feishu_app': {'app_id': 'cli_x', 'app_secret': 'sec'}},
+                'bridge': {'enabled': True, 'allow_open_ids': ['ou_owner'],
+                           'gateway_socket': str(state_dir / 'gateway.sock')},
+            }), encoding='utf-8')
+            child = MagicMock()
+            child.pid = 424242
+            polls = iter([None, None])
+            child.poll.side_effect = lambda: next(polls, None)
+            stop_path = state_dir / 'gateway-supervisor.stop'
+
+            def trigger_stop(_seconds):
+                stop_path.write_text('stop\n', encoding='utf-8')
+
+            with patch.object(gateway_install, '_state_dir', return_value=state_dir), \
+                    patch.object(gateway_install.subprocess, 'Popen', return_value=child), \
+                    patch.object(gateway_install.time, 'sleep', side_effect=trigger_stop):
+                self.assertEqual(gateway_install.run_gateway_daemon(cfg), 0)
+            child.terminate.assert_called_once()
+            self.assertFalse((state_dir / 'gateway-supervisor.json').exists())
+            self.assertFalse(stop_path.exists())

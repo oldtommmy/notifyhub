@@ -570,7 +570,7 @@ def cmd_native_transport(args):
     config = load_config(args.config)
     if config.get('bridge', {}).get('gateway_enabled'):
         from .gateway import run_dsh_client
-        return run_dsh_client(config)
+        return run_dsh_client(config, config_file=args.config)
     settings = config.get('bridge') or {}
     if not settings.get('enabled') or not settings.get('allow_open_ids'):
         raise SystemExit('native bridge requires bridge.enabled=true and a nonempty allow_open_ids')

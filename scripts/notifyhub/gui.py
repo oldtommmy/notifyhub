@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import antigravity_install, dsh_install, gateway_install, installer, native_install, quota, service, updates
+from . import antigravity_install, dsh_install, gateway_install, installer, native_install, quota, updates
 from .channels import channels as channel_names
 from .channels.feishu_app import RECEIVE_ID_TYPES
 from .codex_meta import codex_home, find_db
@@ -76,7 +76,7 @@ def status_payload(config_file):
     agents["dsh"] = {"installed": dsh["profile_installed"], "profiles": dsh["profiles"],
                      "cli_found": dsh["dsh_found"], "desktop_app": dsh["desktop_app"]}
     sidecar = installer.target_path("antigravity").parent / "sidecars/notifyhub/sidecar.json"
-    gateway = service.status(gateway_install.LABEL)
+    gateway = gateway_install.gateway_status()
     app = load_config(native['config_path'])['channels']['feishu_app'] if native['configured'] else {}
     health = read_health(app.get('app_id'))
 
@@ -115,12 +115,12 @@ def status_payload(config_file):
         "continuation": {
             **native, "legacy": native["configured"] and not native["independent_gateway"],
             "gateway_configured": gateway_install.gateway_path(config_file).exists(),
-            "gateway_running": bool(gateway["pid"]), "service_supported": service._is_macos(),
-            "windows_antigravity_only": os.name == "nt",
+            "gateway_running": bool(gateway["pid"]), "service_supported": gateway_install.service_supported(),
+            "windows_background_gateway": os.name == "nt",
             "windows_startup_installed": gateway_install.windows_startup_installed(),
             "gateway_command": (
                 "& " + " ".join("'" + str(part).replace("'", "''") + "'" for part in (
-                    sys.executable, launcher_path(), "--config", gateway_install.gateway_path(config_file), "gateway"
+                    sys.executable, "-X", "utf8", launcher_path(), "--config", gateway_install.gateway_path(config_file), "gateway"
                 )) if os.name == "nt" else ""
             ),
             "antigravity_prepared": sidecar.is_file(),

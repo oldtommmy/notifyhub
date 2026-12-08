@@ -1,5 +1,6 @@
 """Notifications from the Antigravity Stop lifecycle hook."""
 
+from contextlib import closing
 import hashlib
 import re
 import sqlite3
@@ -22,7 +23,7 @@ def _query_summaries(read):
         if extra and any(sidecar.exists() for sidecar in sidecars):
             break
         try:
-            with sqlite3.connect(path.as_uri() + "?mode=ro" + extra, uri=True, timeout=1) as db:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro" + extra, uri=True, timeout=1)) as db:
                 db.row_factory = sqlite3.Row
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
                 result = read(db, columns)

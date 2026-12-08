@@ -280,9 +280,6 @@ async function loadStatus() {
 
 function renderGateway() {
   const mode = state.status.continuation;
-  for (const choice of all("[data-bridge-agent]")) {
-    choice.hidden = mode.windows_antigravity_only && choice.dataset.bridgeAgent !== "antigravity";
-  }
   if (!state.bridgeDirty) {
     const values = {
       enabled: mode.enabled, allow_open_ids: mode.allow_open_ids.join(", "),
@@ -300,10 +297,10 @@ function renderGateway() {
   $("gatewayStart").textContent = mode.gateway_running ? "重载网关" : "启动网关";
   $("gatewayStop").hidden = !mode.gateway_running;
   $("gatewayStop").disabled = state.gatewayBusy;
-  $("windowsStartup").hidden = !mode.windows_antigravity_only || (!mode.enabled && !mode.windows_startup_installed);
+  $("windowsStartup").hidden = !mode.windows_background_gateway || (!mode.enabled && !mode.windows_startup_installed);
   $("windowsStartup").disabled = state.bridgeDirty;
   $("windowsStartup").textContent = mode.windows_startup_installed ? "取消登录时启动" : "设为登录时启动";
-  $("dshAdapter").hidden = mode.windows_antigravity_only || !mode.gateway_configured || !mode.selected_engines.includes("dsh");
+  $("dshAdapter").hidden = !mode.gateway_configured || !mode.selected_engines.includes("dsh");
   $("agyAdapter").hidden = !mode.gateway_configured || !mode.selected_engines.includes("antigravity");
   $("dshAdapter").disabled = state.bridgeDirty;
   $("agyAdapter").disabled = state.bridgeDirty;
@@ -334,9 +331,9 @@ function renderGateway() {
   const label = mode.legacy ? (mode.enabled ? "由 dsh 托管" : "dsh 托管 · 未启用") :
     alive || mode.gateway_running ? "网关运行中" : mode.configured ? "网关已配置" : "独立网关";
   badge($("bridgeStatus"), label, alive ? "on" : "");
-  const launchHint = mode.service_supported ? "保存后启动或重载网关，使白名单与按钮设置生效。"
-    : mode.windows_antigravity_only ? (mode.windows_startup_installed ? "已设置下次登录时自动启动。"
-      : "可配置登录时自动启动，也可在 PowerShell 运行下方命令。")
+  const launchHint = mode.windows_background_gateway ? (mode.windows_startup_installed ? "已设置登录时自动启动，也可从这里重载后台网关。"
+    : "保存后点击「启动网关」，即可在后台运行。") : mode.service_supported
+    ? "保存后启动或重载网关，使白名单与按钮设置生效。"
     : "使用终端中的 gateway 命令启动独立网关。";
   $("gatewayNote").textContent = state.gatewayNote || launchHint;
   $("gatewayCommand").hidden = !mode.gateway_command || !mode.enabled || mode.legacy;

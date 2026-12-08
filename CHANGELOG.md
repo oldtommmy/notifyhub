@@ -4,6 +4,10 @@
 
 ## 0.9.6
 
+- Support a multi-agent Windows gateway for Codex, DeepSeek Harness and
+  Antigravity, including background start from the GUI, optional login startup,
+  and desktop binary discovery. Thanks to Patamon02 for the Windows gateway
+  and live verification.
 - Add a personal Feishu session workspace for favorites and recent chats across
   Codex, DeepSeek Harness and Antigravity.
 
@@ -12,7 +16,7 @@
 - Reconnect Codex RPC after failures, isolate failed session reads and suppress
   the completion hook when NotifyHub can correlate the exact continuation turn.
 - Reconcile missed Antigravity Stop hooks against completed desktop records,
-  discover historical sessions and offer optional Windows logon startup.
+  and discover historical sessions.
 - Add Feishu request status, saved-result retrieval, pending-question overview,
   session search and a continuation health panel in the GUI.
 

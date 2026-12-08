@@ -83,7 +83,7 @@ DeepSeek Harness 可通过 Skill 或 DSH Market 接入。在 Skill 的 GUI 选�
    ~/.local/share/notifyhub/venv/bin/python ~/.agents/skills/notifyhub/scripts/notifyhub.py gui
    ```
 
-2. 在 **飞书续聊**开启续聊、选择 Codex、Antigravity 或 DeepSeek Harness，并填入经过核实的使用者 `open_id`。保存后，在 macOS 点击 **启动网关**。Linux 可运行：
+2. 在 **飞书续聊**开启续聊、选择 Codex、Antigravity 或 DeepSeek Harness，并填入经过核实的使用者 `open_id`。保存后，在 macOS 或 Windows 点击 **启动网关**。Linux 可运行：
 
    ```bash
    ~/.local/share/notifyhub/venv/bin/python ~/.agents/skills/notifyhub/scripts/notifyhub.py \
@@ -95,11 +95,13 @@ DeepSeek Harness 可通过 Skill 或 DSH Market 接入。在 Skill 的 GUI 选�
 
 网关统一收发飞书消息。使用时保持所选 Agent 的桌面 App 运行，权限审批仍在原 App 中处理。已有 DeepSeek Harness 托管安装可使用对应的 GUI 设置，也可切换到独立网关。 [迁移步骤](integrations/dsh-native-bridge/README.md#migrate-gateway)
 
-#### Windows 上续聊 Antigravity
+#### Windows 上续聊
 
-在 Windows 本机用装有 `lark-oapi>=1.8,<2` 的 Python 启动 NotifyHub GUI。进入 **飞书续聊**，勾选 **Antigravity**、填写白名单并保存。点击 **配置 Antigravity 适配器**，再重新打开 Antigravity。把 GUI 显示的启动命令复制到 PowerShell 验证，或用 **设为登录时启动** 让网关在下次 Windows 登录后常驻。Antigravity 桌面 App 需要保持运行。在飞书私聊发 **Antigravity会话** 选择原会话。
+在 Windows 本机用装有 `lark-oapi>=1.8,<2` 的 Python 打开 GUI。进入 **飞书续聊**，勾选要用的 Agent、填写白名单并保存，点击 **启动网关** 在后台运行。需要登录时自动启动，可点 **设为登录时启动**。也可以用 GUI 显示的 PowerShell 命令前台排障。
 
-Windows 网关首版支持 Antigravity。文字问答也可在同一台 Windows 电脑配置，MCP 的 Python 路径使用虚拟环境中的 `Scripts/python.exe`。 [文字问答配置](integrations/dsh-native-bridge/README.md#text-questions)
+- **Codex** 保持桌面目标会话打开。NotifyHub 会查找本机 CLI 或桌面附带的 `codex.exe`。
+- **DeepSeek Harness** 和 **Antigravity** 在 **凭据与适配器** 里点击对应的配置按钮，再重新打开桌面 App。桌面适配器启动时也可按需启动网关。
+- 在飞书私聊发 **帮助** 检查接收，再选择一个原会话发送测试消息。使用文字问答时，将 MCP 的 Python 路径指向虚拟环境中的 `Scripts/python.exe`。 [文字问答配置](integrations/dsh-native-bridge/README.md#text-questions)
 
 ### 配置卡片按钮
 
