@@ -2,7 +2,7 @@
 name: notifyhub
 description: Install and use NotifyHub for agent completion notifications, Feishu desktop continuation, and the local settings GUI. Use for notifyhub、管理界面、飞书机器人配置、完成通知、通知 hook、发件箱、版本更新、剩余额度、飞书续聊、会话卡片和按钮切换.
 metadata:
-  version: "0.9.6"
+  version: "0.9.7"
 ---
 
 # NotifyHub

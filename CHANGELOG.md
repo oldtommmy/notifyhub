@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.7
+
 - Skip Antigravity subagent completion notices and stops without user input, while
   continuing to reconcile Feishu-originated turns.
 - Read the latest Codex prompt from the exact hook turn, using the hook transcript
