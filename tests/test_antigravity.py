@@ -2,12 +2,14 @@ import json
 import time
 from types import SimpleNamespace
 from pathlib import Path
+from contextlib import closing
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from notifyhub import antigravity_bridge, cli, installer
-from notifyhub.adapters.antigravity import parse
+from notifyhub.adapters.antigravity import parse, parse_stop
 
 
 class AntigravityTests(unittest.TestCase):
@@ -78,6 +80,51 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(record.call_args.args[1].session_id, "phone-conversation")
         dispatch.assert_not_called()
 
+    def test_subagent_stops_do_not_dispatch_or_create_tracked_sessions(self):
+        with TemporaryDirectory() as temp, patch.object(Path, 'home', return_value=Path(temp)):
+            path = Path(temp) / '.gemini/antigravity/conversation_summaries.db'
+            path.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, '
+                           'parent_conversation_id TEXT, nesting_depth INTEGER)')
+                db.executemany('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)', [
+                    ('root', 'Main session', None, 0),
+                    ('parent-only', 'Subagent', 'root', 0),
+                    ('depth-only', 'Nested subagent', None, 2),
+                ])
+            args = SimpleNamespace(source='antigravity', config=None, verbose=False, dry_run=False)
+            config = {'antigravity': {'enabled': True, 'track_sessions': True}}
+            event = {'fullyIdle': True, 'executionNum': 0, 'terminationReason': 'NO_TOOL_CALL',
+                     'lastUserInput': '存在文字的子任务同样不应通知'}
+            for conversation in ('parent-only', 'depth-only'):
+                with self.subTest(conversation=conversation), \
+                        patch.object(cli, 'load_config', return_value=config), \
+                        patch.object(cli, '_read_payload', return_value={**event, 'conversationId': conversation}), \
+                        patch.object(cli, '_logger'), patch.object(cli, 'dispatch') as dispatch, \
+                        patch.object(antigravity_bridge, 'record_stop') as record:
+                    self.assertEqual(cli._process_hook(args), 0)
+                    dispatch.assert_not_called()
+                    record.assert_not_called()
+            root = parse({**event, 'conversationId': 'root'}, {
+                'antigravity': {'include_recent_prompt': False, 'include_last_message': False},
+            })
+            self.assertEqual(root.title, 'Main session')
+            self.assertFalse(root.recent_prompt)
+
+    def test_stop_without_user_input_still_reconciles_remote_turn_without_sending_a_blank_card(self):
+        args = SimpleNamespace(source='antigravity', config=None, verbose=False, dry_run=False)
+        config = {'antigravity': {'enabled': True, 'track_sessions': True}}
+        payload = {'conversationId': 'unattributed', 'executionNum': 1, 'fullyIdle': True,
+                   'terminationReason': 'NO_TOOL_CALL', 'lastUserInput': '   '}
+        with patch.object(cli, 'load_config', return_value=config), \
+                patch.object(cli, '_read_payload', return_value=payload), \
+                patch.object(cli, '_logger'), patch.object(cli, 'dispatch') as dispatch, \
+                patch.object(antigravity_bridge, 'record_stop', return_value=False) as record:
+            self.assertEqual(cli._process_hook(args), 0)
+            record.assert_called_once()
+            dispatch.assert_not_called()
+            self.assertIsNone(parse(payload, config))
+
     def test_stop_uses_only_current_turn_and_recorded_completion(self):
         with TemporaryDirectory() as temp:
             transcript = Path(temp) / "transcript.jsonl"
@@ -99,7 +146,8 @@ class AntigravityTests(unittest.TestCase):
             transcript = Path(temp) / "transcript.jsonl"
             event = dict(conversationId="session", executionNum=0, fullyIdle=True,
                          terminationReason="NO_TOOL_CALL", transcriptPath=str(transcript))
-            notification = parse(event, {})
+            notification, send_completion = parse_stop(event, {}, track_session=True)
+            self.assertFalse(send_completion)
             antigravity_bridge.record_stop(event, notification)
             responses = []
             bridge = antigravity_bridge.AntigravityBridge({"bridge": {"antigravity_enabled": True}}, responses.append)
@@ -230,9 +278,6 @@ class AntigravityTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), {"other": {"Stop": []}})
 
     def test_attach_list_merges_historical_main_sessions_from_summaries_db(self):
-        import sqlite3
-        from contextlib import closing
-
         with TemporaryDirectory() as temp, patch.object(Path, "home", return_value=Path(temp)):
             db_path = Path(temp) / ".gemini/antigravity/conversation_summaries.db"
             db_path.parent.mkdir(parents=True)

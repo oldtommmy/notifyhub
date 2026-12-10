@@ -75,19 +75,21 @@ def parse(payload, config):
     last_message = shorten_markdown(full_answer, int(codex_config.get("max_message_chars", 600)))
 
     goal_status = goal.get("status", "") if goal else ""
-    turn_id = str(payload.get("turn_id", ""))
+    turn_id = str(payload.get("turn_id") or "")
     agent_id = str(payload.get("agent_id", "") or payload.get("agent_type", ""))
 
     recent_prompt = ""
     if codex_config.get("include_recent_prompt", True):
-        recent_prompt = (
-            read_turn_prompt(thread, turn_id)
-            or read_recent_prompt(session_id)
-            or thread.get("preview")
-            or thread.get("first_user_message")
-            or ""
-        )
-        recent_prompt = shorten(clean_prompt(recent_prompt), int(codex_config.get("max_prompt_chars", 160)))
+        transcript_path = payload.get("transcript_path")
+        rollout_path = thread.get("rollout_path")
+        if turn_id:
+            if isinstance(transcript_path, str):
+                recent_prompt = read_turn_prompt(transcript_path, turn_id)
+            if not recent_prompt and rollout_path and rollout_path != transcript_path:
+                recent_prompt = read_turn_prompt(rollout_path, turn_id)
+        elif event == "SessionEnd":
+            recent_prompt = clean_prompt(read_recent_prompt(session_id))
+        recent_prompt = shorten(recent_prompt, int(codex_config.get("max_prompt_chars", 160)))
 
     quota_line = ""
     show_quota = False

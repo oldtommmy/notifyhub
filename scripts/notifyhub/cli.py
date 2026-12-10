@@ -9,7 +9,7 @@ from . import __version__, dsh_install, installer, updates
 from .adapters import get_adapter, sources
 from .channels import channels as channel_names
 from .codex_meta import find_db
-from .config import config_path, deep_merge, ensure_config, load_config
+from .config import config_path, ensure_config, load_config
 from .events import Notification
 from .log import get_logger
 from .render import render_text
@@ -75,10 +75,13 @@ def _process_hook(args):
             return 0
 
     track_antigravity = args.source == "antigravity" and config["antigravity"].get("track_sessions") and not args.dry_run
+    send_completion = True
     try:
         adapter = get_adapter(args.source)
-        parse_config = deep_merge(config, {"antigravity": {"enabled": True}}) if track_antigravity else config
-        notification = adapter.parse(payload, parse_config)
+        if args.source == "antigravity":
+            notification, send_completion = adapter.parse_stop(payload, config, track_session=track_antigravity)
+        else:
+            notification = adapter.parse(payload, config)
     except Exception as error:
         logger.exception("failed to parse hook event: %s", error)
         return 0
@@ -103,8 +106,8 @@ def _process_hook(args):
                 return 0
         except (OSError, ValueError) as error:
             logger.warning("Antigravity continuation ledger unavailable: %s", error)
-        if not config["antigravity"]["enabled"]:
-            return 0
+    if not send_completion:
+        return 0
 
     try:
         results = dispatch(notification, config, logger, force=args.force)

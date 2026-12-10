@@ -4,47 +4,66 @@ import re
 import sqlite3
 from pathlib import Path
 
-from .transcripts import _read_events
-
-
 def clean_prompt(text):
     text = str(text or "").strip()
     if text.startswith(("# Files mentioned by the user:", "Files mentioned by the user:")):
-        marker = re.search(r"(?m)^## My request:\s*\n", text)
-        if marker:
-            return text[marker.end():].strip()
-        return "附件消息"
+        marker = re.search(r"(?m)^## My request:[ \t]*", text)
+        return (text[marker.end():].strip() if marker else "") or "附件消息"
     if text.startswith(("<environment_context>", "<permissions instructions>", "<turn_aborted>")):
         return ""
     return text
 
 
-def read_turn_prompt(thread, turn_id):
-    """Read user text belonging to the hook's exact turn from its local rollout."""
-    path = thread.get("rollout_path")
+def read_turn_prompt(path, turn_id):
+    """Read only text attributable to the exact turn in the local rollout."""
     if not path or not turn_id:
         return ""
+    turn_key = turn_id.encode("utf-8", "replace")
+    relevant = (b'"turn_context"', b'"task_started"', b'"task_complete"', b'"user_message"', b'"user"')
     active = False
-    prompt = ""
-    for row in _read_events(path):
-        payload = row.get("payload") or {}
-        kind = row.get("type")
-        if kind == "event_msg" and payload.get("type") == "task_started":
-            active = payload.get("turn_id") == turn_id
-        elif kind == "turn_context":
-            active = payload.get("turn_id") == turn_id
-        elif active and kind == "response_item" and payload.get("role") == "user":
-            parts = [part.get("text", "") for part in payload.get("content", [])
-                     if isinstance(part, dict) and part.get("type") in ("text", "input_text")
-                     and not str(part.get("text", "")).lstrip().startswith(("<image ", "</image>"))]
-            text = clean_prompt("\n".join(parts))
-            if text:
-                prompt = text
-        elif active and kind == "event_msg" and payload.get("type") == "user_message":
-            text = clean_prompt(payload.get("message", ""))
-            if text:
-                prompt = text
-    return prompt
+    user_prompt = ""
+    response_prompt = ""
+    try:
+        with Path(path).expanduser().open("rb") as stream:
+            for line in stream:
+                # Scan a contiguous file without decoding unrelated tool output.
+                if not (turn_key in line or (active and any(token in line for token in relevant))):
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+                    continue
+                payload = row["payload"]
+                kind = row.get("type")
+                event = payload.get("type") if kind == "event_msg" else None
+                marker = payload.get("turn_id")
+                if marker and (kind == "turn_context" or event == "task_started"):
+                    if active and marker != turn_id:
+                        break
+                    active = marker == turn_id
+                    continue
+                if event == "task_complete" and active and marker == turn_id:
+                    break
+                if not (active and (not marker or marker == turn_id)):
+                    continue
+
+                if event == "user_message":
+                    text = clean_prompt(payload.get("message", ""))
+                    if text:
+                        user_prompt = text
+                elif kind == "response_item" and payload.get("role") == "user":
+                    parts = [part["text"] for part in (payload.get("content") or [])
+                             if isinstance(part, dict) and part.get("type") in ("text", "input_text")
+                             and isinstance(part.get("text"), str)
+                             and not part["text"].lstrip().startswith(("<image ", "</image>"))]
+                    text = clean_prompt("\n".join(parts))
+                    if text:
+                        response_prompt = text
+    except (OSError, TypeError, ValueError):
+        return ""
+    return user_prompt or response_prompt
 
 
 def codex_home() -> Path:

@@ -38,6 +38,7 @@ def _query_summaries(read):
 def session_metadata(conversation, *, include_status=False):
     def read(db, available):
         columns = ["title"]
+        columns.extend(name for name in ("parent_conversation_id", "nesting_depth") if name in available)
         if include_status:
             columns.extend(name for name in ("status", "not_fully_idle", "killed", "step_count", "last_modified_time")
                            if name in available)
@@ -91,18 +92,32 @@ def turn_text(path):
 
 
 def parse(payload, config):
+    notification, _ = parse_stop(payload, config)
+    return notification
+
+
+def parse_stop(payload, config, *, track_session=False):
+    """Separate desktop continuation bookkeeping from ordinary completion sends."""
     settings = config.get("antigravity", {})
     conversation = str(payload.get("conversationId") or "")
     execution = payload.get("executionNum")
     reason = str(payload.get("terminationReason") or "")
-    if (not settings.get("enabled", True) or payload.get("fullyIdle") is not True
+    enabled = settings.get("enabled", True)
+    if (not (enabled or track_session) or payload.get("fullyIdle") is not True
             or not conversation or execution is None or not reason):
-        return None
+        return None, False
+
+    metadata = session_metadata(conversation)
+    depth = metadata.get("nesting_depth")
+    if metadata.get("parent_conversation_id") or (isinstance(depth, (int, float)) and depth > 0):
+        return None, False
+
     first, recorded_prompt, answer, turn = turn_text(payload.get("transcriptPath"))
-    prompt = payload.get("lastUserInput") or recorded_prompt
-    if not isinstance(prompt, str):
-        prompt = recorded_prompt
-    prompt = clean_user_input(prompt)
+    last_input = payload.get("lastUserInput")
+    prompt = (clean_user_input(last_input) if isinstance(last_input, str) else "") or recorded_prompt
+    send_completion = enabled and bool(prompt)
+    if not (send_completion or track_session):
+        return None, False
     include_last_message = settings.get("include_last_message", True)
     if not include_last_message or prompt.strip() != recorded_prompt.strip():
         answer = ""
@@ -115,7 +130,7 @@ def parse(payload, config):
     digest = hashlib.sha256(prompt.encode()).hexdigest()[:16]
     return Notification(
         source="antigravity", event="Stop", status_text=status, color="green" if done else "orange",
-        title=shorten(session_metadata(conversation).get("title") or first or project or "Antigravity", 60), project=project, cwd=cwd,
+        title=shorten(metadata.get("title") or first or project or "Antigravity", 60), project=project, cwd=cwd,
         session_id=conversation, turn_id=turn or str(execution), model=str(payload.get("modelName") or ""),
         recent_prompt=shorten(prompt, int(settings.get("max_prompt_chars", 160))) if settings.get("include_recent_prompt", True) else "",
         last_message=shorten_markdown(answer, int(settings.get("max_message_chars", 600))),
@@ -124,4 +139,4 @@ def parse(payload, config):
         dedupe_key=f"antigravity:{conversation}:{turn or execution}:{digest}",
         extra_lines=["[在 Antigravity 继续会话](https://antigravity.google.com/)"] if settings.get("remote_control_link", False) else [],
         full_answer=answer.strip(),
-    )
+    ), send_completion

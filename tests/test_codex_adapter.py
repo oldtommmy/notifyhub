@@ -154,21 +154,85 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertIn("\n", notification.last_message)
         self.assertIn("- 第一项", notification.last_message)
 
-    def test_recent_prompt_from_history(self):
+    def test_hook_transcript_wins_over_stale_thread_index(self):
+        active = self.home / "active.jsonl"
+        stale = self.home / "stale.jsonl"
+        start = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-1"}}
+        complete = {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-1"}}
+        user = {"type": "event_msg", "payload": {"type": "user_message", "message": "当前轮的真实问题"}}
+
+        def response(text):
+            return {"type": "response_item", "payload": {"role": "user", "content": [
+                {"type": "input_text", "text": text},
+            ]}}
+        active.write_text("\n".join(map(json.dumps, [
+            start, user, response("后续内部信息"), complete, response("下一轮开头"),
+        ])), encoding="utf-8")
+        stale.write_text("\n".join(map(json.dumps, [start, response("索引里较旧的记录")])), encoding="utf-8")
+        with patch.object(codex, "read_thread", return_value={"rollout_path": str(stale)}):
+            notification = codex.parse({**self.payload(), "transcript_path": str(active)}, self.config)
+        self.assertEqual(notification.recent_prompt, "当前轮的真实问题")
+
+    def test_later_unscoped_input_does_not_replace_completed_turn_prompt(self):
+        rollout = self.home / "rollout.jsonl"
+        rows = [
+            {"type": "turn_context", "payload": {"turn_id": "turn-1"}},
+            {"type": "response_item", "payload": {"role": "user", "content": [
+                {"type": "input_text", "text": "已完成轮次的问题"},
+            ]}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-1"}},
+            {"type": "response_item", "payload": {"role": "user", "content": [
+                {"type": "input_text", "text": "暂未标记的新输入"},
+            ]}},
+        ]
+        rollout.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        notification = codex.parse({**self.payload(), "transcript_path": str(rollout)}, self.config)
+        self.assertEqual(notification.recent_prompt, "已完成轮次的问题")
+
+    def test_large_rollout_preserves_the_turn_start_outside_its_tail(self):
+        rollout = self.home / "long.jsonl"
+        with rollout.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "turn_context", "payload": {"turn_id": "turn-1"}}) + "\n")
+            handle.write(json.dumps({"type": "response_item", "payload": {"role": "user", "content": [
+                {"type": "input_text", "text": "长任务的本轮问题"},
+            ]}}) + "\n")
+            for _ in range(9):
+                handle.write(json.dumps({"type": "response_item", "payload": {"type": "function_call_output",
+                                                                             "output": "x" * 1_000_000}}) + "\n")
+        notification = codex.parse({**self.payload(), "transcript_path": str(rollout)}, self.config)
+        self.assertEqual(notification.recent_prompt, "长任务的本轮问题")
+
+    def test_unknown_turn_does_not_fall_back_to_old_messages_or_preview(self):
+        (self.home / "history.jsonl").write_text(
+            json.dumps({"session_id": "session-1", "text": "以前的问题"}) + "\n",
+            encoding="utf-8",
+        )
+        with patch.object(codex, "read_thread", return_value={
+            "preview": "会话预览", "first_user_message": "最初的问题",
+        }):
+            notification = codex.parse(self.payload(), self.config)
+            render = codex.parse({**self.payload(), "turn_id": None}, self.config)
+        self.assertEqual(notification.recent_prompt, "")
+        self.assertEqual(render.recent_prompt, "")
+        self.assertEqual(notification.last_message, "已经修好了。")
+
+    def test_session_end_without_turn_can_show_most_recent_history(self):
+        config = deep_merge(self.config, {"codex": {"events": ["SessionEnd"]}})
         (self.home / "history.jsonl").write_text(
             json.dumps({"session_id": "session-1", "text": "帮我修复登录超时"}) + "\n",
             encoding="utf-8",
         )
-        notification = codex.parse(self.payload(), self.config)
+        notification = codex.parse({**self.payload("SessionEnd"), "turn_id": None}, config)
         self.assertEqual(notification.recent_prompt, "帮我修复登录超时")
 
     def test_recent_prompt_is_truncated(self):
-        (self.home / "history.jsonl").write_text(
-            json.dumps({"session_id": "session-1", "text": "x" * 500}) + "\n",
-            encoding="utf-8",
-        )
+        rollout = self.home / "rollout.jsonl"
+        rollout.write_text("\n".join(map(json.dumps, [
+            {"type": "turn_context", "payload": {"turn_id": "turn-1"}},
+            {"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "x" * 500}]}},
+        ])), encoding="utf-8")
         config = deep_merge(self.config, {"codex": {"max_prompt_chars": 20}})
-        notification = codex.parse(self.payload(), config)
+        notification = codex.parse({**self.payload(), "transcript_path": str(rollout)}, config)
         self.assertEqual(len(notification.recent_prompt), 20)
         self.assertTrue(notification.recent_prompt.endswith("…"))
 

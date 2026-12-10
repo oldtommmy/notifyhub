@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Skip Antigravity subagent completion notices and stops without user input, while
+  continuing to reconcile Feishu-originated turns.
+- Read the latest Codex prompt from the exact hook turn, using the hook transcript
+  when available. Omit the prompt when that turn cannot be identified.
+
 ## 0.9.6
 
 - Support a multi-agent Windows gateway for Codex, DeepSeek Harness and
